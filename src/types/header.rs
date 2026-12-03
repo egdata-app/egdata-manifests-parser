@@ -1,93 +1,92 @@
-use hex;
-use log::debug;
-use serde::{Deserialize, Serialize};
-use std::io::{Read, Seek};
 use napi_derive::napi;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
-use crate::parser::reader::ReadExt;
-use crate::{error::ManifestError, types::flags::*};
+use crate::error::ManifestError;
+use crate::parser::reader::SliceReader;
+use crate::types::flags::{STORED_COMPRESSED, STORED_ENCRYPTED};
 
 const MANIFEST_MAGIC: u32 = 0x44BEC00C;
+const MIN_HEADER_SIZE: u32 = 37;
 
+/// Fixed binary manifest file header.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[napi(object)]
 pub struct ManifestHeader {
-    pub header_size: i32,
-    pub data_size_uncompressed: i32,
-    pub data_size_compressed: i32,
+    pub header_size: u32,
+    pub data_size_uncompressed: u32,
+    pub data_size_compressed: u32,
     pub sha1_hash: String,
     pub stored_as: u8,
-    pub version: i32,
-    pub guid: String,
-    pub rolling_hash: i64,
-    pub hash_type: u32,
+    pub version: u32,
+    pub is_compressed: bool,
+    pub is_encrypted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_guid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encryption_key_guid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_header_hex: Option<String>,
 }
 
 impl ManifestHeader {
-    pub fn read<R: Read + Seek>(mut rdr: R) -> Result<Self, ManifestError> {
-        // Read and verify magic number
+    /// Reads and validates the binary manifest header from `rdr`.
+    pub fn read(rdr: &mut SliceReader<'_>) -> Result<Self, ManifestError> {
+        let total_len = rdr.len();
         let magic = rdr.u32()?;
         if magic != MANIFEST_MAGIC {
-            return Err(ManifestError::Invalid("invalid manifest magic number".to_string()));
+            return Err(ManifestError::Invalid(
+                "invalid manifest magic number".to_string(),
+            ));
         }
 
-        // Read header size
-        let header_size = rdr.i32()?;
-        debug!("  Header size from file: {}", header_size);
+        let header_size = rdr.u32()?;
+        if header_size < MIN_HEADER_SIZE || (header_size as usize) > total_len {
+            return Err(ManifestError::Invalid(format!(
+                "invalid header size: {} (file length: {})",
+                header_size, total_len
+            )));
+        }
 
-        // Read data sizes
-        let data_size_uncompressed = rdr.i32()?;
-        let data_size_compressed = rdr.i32()?;
-
-        // Read SHA-1 hash (20 bytes)
-        let hash_bytes = rdr.read_bytes_tolerant(20)?;
-        let hash = if hash_bytes.len() == 20 {
-            let mut hash_array = [0u8; 20];
-            hash_array.copy_from_slice(&hash_bytes);
-            hash_array
-        } else {
-            debug!("Warning: Expected 20 bytes for SHA hash but got {} bytes", hash_bytes.len());
-            let mut padded_hash = [0u8; 20];
-            let copy_len = hash_bytes.len().min(20);
-            padded_hash[..copy_len].copy_from_slice(&hash_bytes[..copy_len]);
-            padded_hash
-        };
-        debug!("Raw SHA-1 bytes from file: {:02x?}", hash);
-
-        // Read stored_as flag
+        let data_size_uncompressed = rdr.u32()?;
+        let data_size_compressed = rdr.u32()?;
+        let sha1_hash = rdr.sha1_hex()?;
         let stored_as = rdr.u8()?;
 
-        // Read version if header size > 37 bytes
-        let version = if header_size > 37 {
-            rdr.i32()?
-        } else {
-            0 // Default to 0 for older versions
-        };
+        let version = if header_size >= 41 { rdr.u32()? } else { 0 };
 
-        // Skip to the end of the header
-        let current_pos = rdr.stream_position()?;
-        if current_pos < header_size as u64 {
-            rdr.seek(std::io::SeekFrom::Start(header_size as u64))?;
+        let mut manifest_guid = None;
+        let mut encryption_key_guid = None;
+        let mut extra_header_hex = None;
+
+        if header_size > 41 {
+            let extra = rdr.read_slice((header_size - 41) as usize)?;
+            extra_header_hex = Some(hex::encode(extra));
+            if extra.len() >= 32 {
+                let mut er = SliceReader::new(extra);
+                let mg = er.fguid_bytes()?;
+                if mg != [0u8; 16] {
+                    manifest_guid = Some(Uuid::from_bytes(mg).to_string());
+                }
+                let eg = er.fguid_bytes()?;
+                if eg != [0u8; 16] {
+                    encryption_key_guid = Some(Uuid::from_bytes(eg).to_string());
+                }
+            }
         }
 
         Ok(Self {
             header_size,
             data_size_uncompressed,
             data_size_compressed,
-            sha1_hash: hex::encode(hash),
+            sha1_hash,
             stored_as,
             version,
-            guid: String::new(), // Not used in newer versions
-            rolling_hash: 0,     // Not used in newer versions
-            hash_type: 0,        // Not used in newer versions
+            is_compressed: (stored_as & STORED_COMPRESSED) != 0,
+            is_encrypted: (stored_as & STORED_ENCRYPTED) != 0,
+            manifest_guid,
+            encryption_key_guid,
+            extra_header_hex,
         })
-    }
-
-    /// helpers
-    pub fn is_compressed(&self) -> bool {
-        self.stored_as & STORED_COMPRESSED != 0
-    }
-    pub fn is_encrypted(&self) -> bool {
-        self.stored_as & STORED_ENCRYPTED != 0
     }
 }

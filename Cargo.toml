@@ -1,28 +1,26 @@
 [package]
 name = "egdata-manifests-parser"
-version = "0.1.1"
+version = "2.0.0"
 edition = "2024"
 description = "A parser for Epic Games manifest files"
-license = "MIT"
-repository = "https://github.com/nachoaldamav/egdata-manifests-parser"
+license = "EUPL-1.2"
+repository = "https://github.com/egdata-app/egdata-manifests-parser"
 readme = "README.md"
 keywords = ["epic", "games", "manifest", "parser"]
 categories = ["parsing", "game-development"]
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-byteorder = "1.5.1"
 hex = "0.4.3"
 miniz_oxide = "0.9.1"
 sha1 = "0.11.0"
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["fs", "rt", "rt-multi-thread"] }
 serde = { version = "1.0.229", features = ["derive"] }
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid = "1.29.3"
 thiserror = "2.0.21"
 log = "0.4.35"
-env_logger = "0.11.12"
 serde_json = "1.0.154"
 
 # NAPI-RS dependencies
@@ -33,5 +31,10 @@ napi-derive = "3.7.2"
 napi-build = "2.7.0"
 
 [dev-dependencies]
-napi = { version = "3.16.3", default-features = false, features = ["napi4", "serde-json", "tokio_rt"] }
 env_logger = "0.11.12"
+tokio = { version = "1.54.1", features = ["macros"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

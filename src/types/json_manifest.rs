@@ -1,53 +1,76 @@
-use serde::{Deserialize, Serialize};
-use crate::error::ManifestError;
-use crate::types::manifest::Manifest;
-use crate::types::header::ManifestHeader;
-use crate::types::meta::ManifestMeta;
-use crate::types::chunk::{ChunkDataList, Chunk};
-use crate::types::file::{FileManifestList, FileManifest};
-use crate::types::chunk::ChunkPart;
-use uuid::Uuid;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
-use hex;
 
-/// JSON representation of a manifest file
+use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
+use uuid::Uuid;
+
+use crate::error::ManifestError;
+use crate::types::chunk::{Chunk, ChunkDataList, ChunkPart};
+use crate::types::file::{EFileMetaFlags, FileManifest, FileManifestList};
+use crate::types::header::ManifestHeader;
+use crate::types::manifest::Manifest;
+use crate::types::meta::ManifestMeta;
+use crate::types::options::ResolvedParseOptions;
+
+const DEFAULT_CHUNK_WINDOW_SIZE: u32 = 1024 * 1024;
+
+/// JSON representation of an Epic Games manifest file (legacy format).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonManifest {
     #[serde(rename = "ManifestFileVersion")]
     pub manifest_file_version: String,
-    #[serde(rename = "bIsFileData")]
+    #[serde(rename = "bIsFileData", default)]
     pub is_file_data: bool,
-    #[serde(rename = "AppID")]
+    #[serde(rename = "AppID", default)]
     pub app_id: String,
-    #[serde(rename = "AppNameString")]
+    #[serde(rename = "AppNameString", default)]
     pub app_name_string: String,
-    #[serde(rename = "BuildVersionString")]
+    #[serde(rename = "BuildVersionString", default)]
     pub build_version_string: String,
-    #[serde(rename = "LaunchExeString")]
+    #[serde(rename = "LaunchExeString", default)]
     pub launch_exe_string: String,
-    #[serde(rename = "LaunchCommand")]
+    #[serde(rename = "LaunchCommand", default)]
     pub launch_command: String,
-    #[serde(rename = "PrereqIds")]
+    #[serde(rename = "PrereqIds", default)]
     pub prereq_ids: Vec<String>,
-    #[serde(rename = "PrereqName")]
+    #[serde(rename = "PrereqName", default)]
     pub prereq_name: String,
-    #[serde(rename = "PrereqPath")]
+    #[serde(rename = "PrereqPath", default)]
     pub prereq_path: String,
-    #[serde(rename = "PrereqArgs")]
+    #[serde(rename = "PrereqArgs", default)]
     pub prereq_args: String,
-    #[serde(rename = "FileManifestList")]
+    #[serde(rename = "FileManifestList", default)]
     pub file_manifest_list: Vec<JsonFileManifest>,
+    #[serde(rename = "ChunkHashList", default)]
+    pub chunk_hash_list: HashMap<String, String>,
+    #[serde(rename = "ChunkShaList", default)]
+    pub chunk_sha_list: HashMap<String, String>,
+    #[serde(rename = "DataGroupList", default)]
+    pub data_group_list: HashMap<String, String>,
+    #[serde(rename = "ChunkFilesizeList", default)]
+    pub chunk_filesize_list: HashMap<String, String>,
+    #[serde(rename = "CustomFields", default)]
+    pub custom_fields: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonFileManifest {
     #[serde(rename = "Filename")]
     pub filename: String,
-    #[serde(rename = "FileHash")]
+    #[serde(rename = "FileHash", default)]
     pub file_hash: String,
+    #[serde(rename = "SymlinkTarget", default)]
+    pub symlink_target: String,
     #[serde(rename = "bIsUnixExecutable", default)]
-    pub is_unix_executable: Option<bool>,
-    #[serde(rename = "FileChunkParts")]
+    pub is_unix_executable: bool,
+    #[serde(rename = "bIsReadOnly", default)]
+    pub is_read_only: bool,
+    #[serde(rename = "bIsCompressed", default)]
+    pub is_compressed: bool,
+    #[serde(rename = "InstallTags", default)]
+    pub install_tags: Vec<String>,
+    #[serde(rename = "FileChunkParts", default)]
     pub file_chunk_parts: Vec<JsonFileChunkPart>,
 }
 
@@ -61,235 +84,375 @@ pub struct JsonFileChunkPart {
     pub size: String,
 }
 
+/// Decodes Epic's 3-ASCII-digit-per-byte little-endian blob encoding (`FBlobToByteArray`).
+fn decode_blob_bytes(s: &str, expected_bytes: usize) -> Result<Vec<u8>, ManifestError> {
+    if !s.is_ascii() {
+        return Err(ManifestError::Invalid(format!(
+            "non-ASCII blob string: '{}'",
+            s
+        )));
+    }
+    let expected_len = expected_bytes * 3;
+    if s.len() != expected_len {
+        return Err(ManifestError::Invalid(format!(
+            "expected {}-char blob string ({} bytes), got {} chars",
+            expected_len,
+            expected_bytes,
+            s.len()
+        )));
+    }
+
+    let mut out = Vec::with_capacity(expected_bytes);
+    for chunk in s.as_bytes().chunks_exact(3) {
+        let part = std::str::from_utf8(chunk)
+            .map_err(|e| ManifestError::Invalid(format!("invalid UTF-8 in blob: {}", e)))?;
+        let val = part.parse::<u8>().map_err(|e| {
+            ManifestError::Invalid(format!("invalid byte '{}' in blob '{}': {}", part, s, e))
+        })?;
+        out.push(val);
+    }
+    Ok(out)
+}
+
+fn decode_blob_u8(s: &str) -> Result<u8, ManifestError> {
+    if s.is_empty() {
+        return Ok(0);
+    }
+    let bytes = decode_blob_bytes(s, 1)?;
+    Ok(bytes[0])
+}
+
+fn decode_blob_u32(s: &str) -> Result<u32, ManifestError> {
+    if s.is_empty() {
+        return Ok(0);
+    }
+    // Epic normally writes 12 chars (4 bytes LE), though some fields may be 24 chars (8 bytes LE).
+    if s.len() == 24 {
+        let val = decode_blob_u64(s)?;
+        return u32::try_from(val).map_err(|_| {
+            ManifestError::Invalid(format!("blob u64 value {} overflows u32", val))
+        });
+    }
+    let bytes = decode_blob_bytes(s, 4)?;
+    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn decode_blob_u64(s: &str) -> Result<u64, ManifestError> {
+    if s.is_empty() {
+        return Ok(0);
+    }
+    if s.len() == 12 {
+        return Ok(decode_blob_u32(s)? as u64);
+    }
+    let bytes = decode_blob_bytes(s, 8)?;
+    Ok(u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
+fn decode_blob_sha1(s: &str) -> Result<String, ManifestError> {
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    let bytes = decode_blob_bytes(s, 20)?;
+    Ok(hex::encode(bytes))
+}
+
+fn normalize_guid_map(map: &HashMap<String, String>) -> Result<HashMap<Uuid, String>, ManifestError> {
+    let mut out = HashMap::with_capacity(map.len());
+    for (k, v) in map {
+        let uuid = Uuid::from_str(k)
+            .map_err(|e| ManifestError::Invalid(format!("invalid chunk GUID '{}': {}", k, e)))?;
+        out.insert(uuid, v.clone());
+    }
+    Ok(out)
+}
+
 impl JsonManifest {
-    /// Parse JSON manifest from string
-    pub fn from_str(json_str: &str) -> Result<Self, ManifestError> {
+    /// Parses a JSON manifest from a UTF-8 string.
+    pub fn parse(json_str: &str) -> Result<Self, ManifestError> {
         serde_json::from_str(json_str)
             .map_err(|e| ManifestError::Invalid(format!("JSON parsing error: {}", e)))
     }
 
-    /// Convert JSON manifest to standard Manifest structure
-    pub fn to_manifest(self) -> Result<Manifest, ManifestError> {
-        // Create a basic header (not used for JSON manifests)
+    /// Converts this `JsonManifest` into the unified `Manifest` representation.
+    pub fn to_manifest(
+        self,
+        raw_bytes: &[u8],
+        options: &ResolvedParseOptions,
+    ) -> Result<Manifest, ManifestError> {
+        let version = decode_blob_u32(&self.manifest_file_version)?;
+        let app_id = decode_blob_u32(&self.app_id)?;
+        let raw_len_u32 = u32::try_from(raw_bytes.len()).unwrap_or(u32::MAX);
+        let sha1_hash = hex::encode(Sha1::digest(raw_bytes));
+
         let header = ManifestHeader {
             header_size: 0,
-            data_size_uncompressed: 0,
-            data_size_compressed: 0,
-            sha1_hash: self.generate_manifest_sha1_hash()?,
+            data_size_uncompressed: raw_len_u32,
+            data_size_compressed: raw_len_u32,
+            sha1_hash,
             stored_as: 0,
-            version: self.parse_version()? as i32,
-            guid: String::new(),
-            rolling_hash: 0,
-            hash_type: 0,
+            version,
+            is_compressed: false,
+            is_encrypted: false,
+            manifest_guid: None,
+            encryption_key_guid: None,
+            extra_header_hex: None,
         };
 
-        // Create metadata
         let meta = ManifestMeta {
-            data_size: 0, // Not applicable for JSON
+            data_size: 0,
             data_version: 0,
-            feature_level: 0,
-            is_file_data: true,
-            app_id: self.parse_app_id()? as i32,
-            app_name: self.app_name_string.clone(),
-            build_version: self.build_version_string.clone(),
-            launch_exe: self.launch_exe_string.clone(),
-            launch_command: String::new(),
-            prereq_ids: Vec::new(),
-            prereq_name: String::new(),
-            prereq_path: String::new(),
-            prereq_args: String::new(),
+            feature_level: version as i32,
+            is_file_data: self.is_file_data,
+            app_id,
+            app_name: self.app_name_string,
+            build_version: self.build_version_string,
+            launch_exe: self.launch_exe_string,
+            launch_command: self.launch_command,
+            prereq_ids: self.prereq_ids,
+            prereq_name: self.prereq_name,
+            prereq_path: self.prereq_path,
+            prereq_args: self.prereq_args,
             build_id: None,
+            uninstall_action_path: None,
+            uninstall_action_args: None,
         };
 
-        // Extract unique chunks from file chunk parts
-        // For JSON manifests, use a standard chunk size approach since the size values
-        // in the manifest represent file offsets/ranges, not actual chunk sizes
-        const STANDARD_CHUNK_SIZE: u64 = 1024 * 1024; // 1MB standard chunk size
-        let mut unique_chunks = std::collections::HashSet::<String>::new();
-        
-        for file in &self.file_manifest_list {
-            for chunk_part in &file.file_chunk_parts {
-                let guid = Uuid::from_str(&chunk_part.guid)
-                    .map_err(|e| ManifestError::Invalid(format!("Invalid GUID: {}", e)))?;
-                unique_chunks.insert(guid.to_string());
+        let chunk_hashes = normalize_guid_map(&self.chunk_hash_list)?;
+        let chunk_shas = normalize_guid_map(&self.chunk_sha_list)?;
+        let chunk_groups = normalize_guid_map(&self.data_group_list)?;
+        let chunk_filesizes = normalize_guid_map(&self.chunk_filesize_list)?;
+
+        // Collect unique chunks in deterministic order (first-seen across files, then any extras sorted).
+        let mut chunk_order: Vec<Uuid> = Vec::new();
+        let mut uuid_to_idx: HashMap<Uuid, u32> = HashMap::new();
+        let mut max_end_per_chunk: Vec<u32> = Vec::new();
+
+        // Pre-decode file parts while discovering chunk order and window sizes.
+        let mut decoded_files = Vec::with_capacity(self.file_manifest_list.len());
+        for jf in self.file_manifest_list {
+            let mut decoded_parts = Vec::with_capacity(jf.file_chunk_parts.len());
+            let mut file_size: i64 = 0;
+
+            for jp in jf.file_chunk_parts {
+                let uuid = Uuid::from_str(&jp.guid).map_err(|e| {
+                    ManifestError::Invalid(format!("invalid chunk part GUID '{}': {}", jp.guid, e))
+                })?;
+                let offset = decode_blob_u32(&jp.offset)?;
+                let size = decode_blob_u32(&jp.size)?;
+                file_size = file_size
+                    .checked_add(size as i64)
+                    .ok_or_else(|| ManifestError::Invalid("file size overflow".to_string()))?;
+
+                let end = offset.saturating_add(size);
+                let idx = match uuid_to_idx.get(&uuid) {
+                    Some(&existing) => {
+                        let slot = &mut max_end_per_chunk[existing as usize];
+                        if end > *slot {
+                            *slot = end;
+                        }
+                        existing
+                    }
+                    None => {
+                        let new_idx = chunk_order.len() as u32;
+                        uuid_to_idx.insert(uuid, new_idx);
+                        chunk_order.push(uuid);
+                        max_end_per_chunk.push(end);
+                        new_idx
+                    }
+                };
+
+                decoded_parts.push((idx, uuid, offset, size));
+            }
+
+            let mut flags: u8 = 0;
+            if jf.is_read_only {
+                flags |= EFileMetaFlags::ReadOnly as u8;
+            }
+            if jf.is_compressed {
+                flags |= EFileMetaFlags::Compressed as u8;
+            }
+            if jf.is_unix_executable {
+                flags |= EFileMetaFlags::UnixExecutable as u8;
+            }
+
+            let sha_hash = decode_blob_sha1(&jf.file_hash)?;
+            decoded_files.push((
+                jf.filename,
+                jf.symlink_target,
+                sha_hash,
+                flags,
+                jf.is_read_only,
+                jf.is_compressed,
+                jf.is_unix_executable,
+                jf.install_tags,
+                file_size,
+                decoded_parts,
+            ));
+        }
+
+        // Append any extra chunks declared in ChunkHashList that weren't referenced by any file.
+        if uuid_to_idx.len() < chunk_hashes.len() {
+            let mut extras: BTreeMap<Uuid, ()> = BTreeMap::new();
+            for &uuid in chunk_hashes.keys() {
+                if !uuid_to_idx.contains_key(&uuid) {
+                    extras.insert(uuid, ());
+                }
+            }
+            for (uuid, _) in extras {
+                let new_idx = chunk_order.len() as u32;
+                uuid_to_idx.insert(uuid, new_idx);
+                chunk_order.push(uuid);
+                max_end_per_chunk.push(DEFAULT_CHUNK_WINDOW_SIZE);
             }
         }
-        
-        // Create chunks with standard size
-        let mut chunks = std::collections::HashMap::new();
-        for guid in unique_chunks {
-            // Generate hash from GUID for JSON manifests since hash data is not available
-            let hash = Self::generate_hash_from_guid(&guid);
-            let sha_hash = Self::generate_sha_hash_from_guid(&guid);
-            
-            chunks.insert(guid.clone(), Chunk {
-                guid: guid.clone(),
+
+        let mut chunks = Vec::with_capacity(chunk_order.len());
+        let mut download_size: i64 = 0;
+        for (i, uuid) in chunk_order.iter().enumerate() {
+            let guid_str = uuid.to_string();
+            let hash = match chunk_hashes.get(uuid) {
+                Some(blob) => {
+                    let v = decode_blob_u64(blob)?;
+                    hex::encode(v.to_be_bytes())
+                }
+                None => String::new(),
+            };
+            let sha_hash = chunk_shas
+                .get(uuid)
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let group = match chunk_groups.get(uuid) {
+                Some(blob) => decode_blob_u8(blob)?,
+                None => 0,
+            };
+            let window_size = max_end_per_chunk[i].max(DEFAULT_CHUNK_WINDOW_SIZE);
+            let file_size = match chunk_filesizes.get(uuid) {
+                Some(blob) => {
+                    let v = decode_blob_u64(blob)?;
+                    i64::try_from(v).map_err(|_| {
+                        ManifestError::Invalid(format!("chunk file_size overflows i64: {}", v))
+                    })?
+                }
+                None => window_size as i64,
+            };
+            download_size = download_size
+                .checked_add(file_size)
+                .ok_or_else(|| ManifestError::Invalid("download_size overflow".to_string()))?;
+
+            chunks.push(Chunk {
+                guid: guid_str,
                 hash,
                 sha_hash,
-                group: 0,
-                window_size: STANDARD_CHUNK_SIZE as u32, // Standard uncompressed size
-                file_size: STANDARD_CHUNK_SIZE.to_string(), // Standard compressed size
+                group,
+                window_size,
+                file_size,
+                chunk_key_guid: None,
             });
         }
 
-        let chunk_lookup = chunks.iter().enumerate()
-            .map(|(i, (guid, _))| (guid.clone(), i as u32))
-            .collect();
-
-        let chunk_list = ChunkDataList {
-            data_size: 0, // Not applicable for JSON
-            data_version: 0,
-            count: chunks.len() as u32,
-            elements: chunks.into_values().collect(),
-            chunk_lookup,
+        let chunk_lookup = if options.include_chunk_lookup {
+            let mut lookup = HashMap::with_capacity(chunks.len());
+            for (i, chunk) in chunks.iter().enumerate() {
+                lookup.insert(chunk.guid.clone(), i as u32);
+            }
+            Some(lookup)
+        } else {
+            None
         };
 
-        // Convert file manifest list
-        let mut files = Vec::new();
-        for json_file in &self.file_manifest_list {
-            let mut chunk_parts = Vec::new();
-            for json_chunk_part in &json_file.file_chunk_parts {
-                let guid = Uuid::from_str(&json_chunk_part.guid)
-                    .map_err(|e| ManifestError::Invalid(format!("Invalid GUID: {}", e)))?;
-                
+        let mut files = Vec::with_capacity(decoded_files.len());
+        let mut install_size: i64 = 0;
+        for (
+            filename,
+            symlink_target,
+            sha_hash,
+            file_meta_flags,
+            is_read_only,
+            is_compressed,
+            is_unix_executable,
+            install_tags,
+            file_size,
+            decoded_parts,
+        ) in decoded_files
+        {
+            install_size = install_size
+                .checked_add(file_size)
+                .ok_or_else(|| ManifestError::Invalid("install_size overflow".to_string()))?;
+
+            let mut chunk_parts = Vec::with_capacity(decoded_parts.len());
+            for (idx, uuid, offset, size) in decoded_parts {
+                let chunk = if options.include_chunk_in_parts {
+                    chunks.get(idx as usize).cloned()
+                } else {
+                    None
+                };
                 chunk_parts.push(ChunkPart {
-                    data_size: 0, // Not applicable for JSON
-                    parent_guid: guid.to_string(),
-                    offset: self.parse_hex_string(&json_chunk_part.offset)? as u32,
-                    size: self.parse_hex_string(&json_chunk_part.size)? as u32,
-                    chunk: None, // Will be populated later if needed
+                    data_size: 0,
+                    parent_guid: uuid.to_string(),
+                    offset,
+                    size,
+                    chunk_index: idx,
+                    chunk,
                 });
             }
 
-            let file_size: i64 = chunk_parts.iter().map(|cp| cp.size as i64).sum();
-            
             files.push(FileManifest {
-                filename: json_file.filename.clone(),
-                symlink_target: String::new(),
-                sha_hash: hex::encode(self.parse_file_hash(&json_file.file_hash)?),
-                file_meta_flags: if json_file.is_unix_executable.unwrap_or(false) { 4 } else { 0 }, // UnixExecutable = 1 << 2 = 4
-                install_tags: Vec::new(),
+                filename,
+                symlink_target,
+                sha_hash,
+                file_meta_flags,
+                is_read_only,
+                is_compressed,
+                is_unix_executable,
+                install_tags,
                 chunk_parts,
                 file_size,
-                mime_type: String::new(),
+                md5_hash: None,
+                mime_type: None,
+                sha256_hash: None,
             });
         }
 
+        let chunk_list = ChunkDataList {
+            data_size: 0,
+            data_version: 0,
+            count: chunks.len() as u32,
+            elements: chunks,
+            chunk_lookup,
+        };
+
         let file_list = FileManifestList {
-            data_size: 0, // Not applicable for JSON
+            data_size: 0,
             data_version: 0,
             count: files.len() as u32,
             file_manifest_list: files,
         };
 
         Ok(Manifest {
+            format: "json".to_string(),
             header,
             meta: Some(meta),
             chunk_list: Some(chunk_list),
             file_list: Some(file_list),
+            custom_fields: self.custom_fields,
+            download_size,
+            install_size,
+            sha1_verified: true,
         })
-    }
-
-    fn parse_version(&self) -> Result<u32, ManifestError> {
-        // Handle large version numbers by taking only the last 8 digits or converting to a reasonable value
-        if self.manifest_file_version.len() > 8 {
-            // Take the last 8 digits to fit in u32
-            let trimmed = &self.manifest_file_version[self.manifest_file_version.len() - 8..];
-            trimmed.parse::<u32>()
-                .map_err(|e| ManifestError::Invalid(format!("Invalid version format: {}", e)))
-        } else {
-            self.manifest_file_version.parse::<u32>()
-                .map_err(|e| ManifestError::Invalid(format!("Invalid version format: {}", e)))
-        }
-    }
-
-    fn parse_app_id(&self) -> Result<u32, ManifestError> {
-        // Parse app ID string like "000000000000" to u32
-        self.app_id.parse::<u32>()
-            .map_err(|e| ManifestError::Invalid(format!("Invalid app ID format: {}", e)))
-    }
-
-    fn parse_hex_string(&self, hex_str: &str) -> Result<i64, ManifestError> {
-        // Parse as decimal (despite the method name, these are actually decimal values in JSON manifests)
-        let value = hex_str.parse::<u64>()
-            .map_err(|e| ManifestError::Invalid(format!("Invalid number string '{}': {}", hex_str, e)))?;
-        
-        Ok(value as i64)
-    }
-
-    fn parse_file_hash(&self, hash_str: &str) -> Result<[u8; 20], ManifestError> {
-        // Parse file hash string to 20-byte array
-        if hash_str.len() != 60 { // 20 bytes * 3 digits each
-            return Err(ManifestError::Invalid(format!("Invalid file hash length: {}", hash_str.len())));
-        }
-
-        let mut hash = [0u8; 20];
-        for i in 0..20 {
-            let start = i * 3;
-            let end = start + 3;
-            let byte_str = &hash_str[start..end];
-            hash[i] = byte_str.parse::<u8>()
-                .map_err(|e| ManifestError::Invalid(format!("Invalid hash byte '{}': {}", byte_str, e)))?;
-        }
-        Ok(hash)
-    }
-
-    /// Generate a hash from GUID for JSON manifests
-    fn generate_hash_from_guid(guid: &str) -> String {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        
-        let mut hasher = DefaultHasher::new();
-        guid.hash(&mut hasher);
-        let hash_value = hasher.finish();
-        format!("{:016x}", hash_value)
-    }
-
-    /// Generate a SHA hash from GUID for JSON manifests
-    fn generate_sha_hash_from_guid(guid: &str) -> String {
-        use sha1::{Digest, Sha1};
-        
-        let mut hasher = Sha1::new();
-        hasher.update(guid.as_bytes());
-        let result = hasher.finalize();
-        hex::encode(result)
-    }
-
-    /// Generate a SHA1 hash for the manifest header
-    fn generate_manifest_sha1_hash(&self) -> Result<String, ManifestError> {
-        use sha1::{Digest, Sha1};
-        
-        let mut hasher = Sha1::new();
-        
-        // Hash key manifest properties to create a unique identifier
-        hasher.update(self.manifest_file_version.as_bytes());
-        hasher.update(self.app_id.as_bytes());
-        hasher.update(self.app_name_string.as_bytes());
-        hasher.update(self.build_version_string.as_bytes());
-        hasher.update(self.launch_exe_string.as_bytes());
-        
-        // Include file count for uniqueness
-        hasher.update(self.file_manifest_list.len().to_string().as_bytes());
-        
-        let result = hasher.finalize();
-        Ok(hex::encode(result))
     }
 }
 
-/// Detect if the input data is a JSON manifest
-pub fn is_json_manifest(data: &[u8]) -> bool {
-    // Check if the data starts with '{' and contains expected JSON manifest fields
-    if data.is_empty() || data[0] != b'{' {
-        return false;
+/// Detects JSON manifest input in O(1) without parsing the document twice.
+pub fn is_json_manifest(mut data: &[u8]) -> bool {
+    if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        data = &data[3..];
     }
-
-    // Try to parse as JSON and check for required fields
-    if let Ok(json_str) = std::str::from_utf8(data) {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) {
-            return value.get("ManifestFileVersion").is_some() 
-                && value.get("FileManifestList").is_some();
+    for &b in data {
+        if !b.is_ascii_whitespace() {
+            return b == b'{';
         }
     }
-    
     false
 }

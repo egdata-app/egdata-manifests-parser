@@ -1,270 +1,238 @@
-//! Tiny helpers for LE primitives and UE-style FStrings.
+//! Zero-copy, bounds-checked slice reader for Unreal Engine binary manifests.
 
-use byteorder::{ByteOrder, LittleEndian};
-use std::io::{self, Read, Seek, SeekFrom};
 use uuid::Uuid;
 
-/// Extension methods, implemented for every `Read`.
-pub trait ReadExt: Read + Seek {
-  fn i32(&mut self) -> io::Result<i32> {
-    let bytes = self.read_bytes_tolerant(4)?;
-    if bytes.len() < 4 {
-      return Err(io::Error::new(
-        io::ErrorKind::UnexpectedEof,
-        format!("Expected 4 bytes for i32 but got {} bytes", bytes.len()),
-      ));
-    }
-    Ok(LittleEndian::read_i32(&bytes))
-  }
-  fn u8(&mut self) -> io::Result<u8> {
-    let bytes = self.read_bytes_tolerant(1)?;
-    if bytes.is_empty() {
-      return Err(io::Error::new(
-        io::ErrorKind::UnexpectedEof,
-        "Expected 1 byte for u8 but got 0 bytes",
-      ));
-    }
-    Ok(bytes[0])
-  }
-  fn u32(&mut self) -> io::Result<u32> {
-    let bytes = self.read_bytes_tolerant(4)?;
-    if bytes.len() < 4 {
-      return Err(io::Error::new(
-        io::ErrorKind::UnexpectedEof,
-        format!("Expected 4 bytes for u32 but got {} bytes", bytes.len()),
-      ));
-    }
-    Ok(LittleEndian::read_u32(&bytes))
-  }
-  fn i64(&mut self) -> io::Result<i64> {
-    let bytes = self.read_bytes_tolerant(8)?;
-    if bytes.len() < 8 {
-      return Err(io::Error::new(
-        io::ErrorKind::UnexpectedEof,
-        format!("Expected 8 bytes for i64 but got {} bytes", bytes.len()),
-      ));
-    }
-    Ok(LittleEndian::read_i64(&bytes))
-  }
-  fn u64(&mut self) -> io::Result<u64> {
-    let bytes = self.read_bytes_tolerant(8)?;
-    if bytes.len() < 8 {
-      return Err(io::Error::new(
-        io::ErrorKind::UnexpectedEof,
-        format!("Expected 8 bytes for u64 but got {} bytes", bytes.len()),
-      ));
-    }
-    Ok(LittleEndian::read_u64(&bytes))
-  }
+use crate::error::ManifestError;
 
-  // Additional primitive type readers
-  fn i8(&mut self) -> io::Result<i8> {
-    let bytes = self.read_bytes_tolerant(1)?;
-    if bytes.is_empty() {
-      return Err(io::Error::new(
-        io::ErrorKind::UnexpectedEof,
-        "Expected 1 byte for i8 but got 0 bytes",
-      ));
-    }
-    Ok(bytes[0] as i8)
-  }
-  fn i16(&mut self) -> io::Result<i16> {
-    let bytes = self.read_bytes_tolerant(2)?;
-    if bytes.len() < 2 {
-      return Err(io::Error::new(
-        io::ErrorKind::UnexpectedEof,
-        format!("Expected 2 bytes for i16 but got {} bytes", bytes.len()),
-      ));
-    }
-    Ok(LittleEndian::read_i16(&bytes))
-  }
-  fn u16(&mut self) -> io::Result<u16> {
-    let bytes = self.read_bytes_tolerant(2)?;
-    if bytes.len() < 2 {
-      return Err(io::Error::new(
-        io::ErrorKind::UnexpectedEof,
-        format!("Expected 2 bytes for u16 but got {} bytes", bytes.len()),
-      ));
-    }
-    Ok(LittleEndian::read_u16(&bytes))
-  }
-  fn bool(&mut self) -> io::Result<bool> {
-    self.u8().map(|b| b != 0)
-  }
-  fn f32(&mut self) -> io::Result<f32> {
-    let bytes = self.read_bytes_tolerant(4)?;
-    if bytes.len() < 4 {
-      return Err(io::Error::new(
-        io::ErrorKind::UnexpectedEof,
-        format!("Expected 4 bytes for f32 but got {} bytes", bytes.len()),
-      ));
-    }
-    Ok(LittleEndian::read_f32(&bytes))
-  }
-  fn f64(&mut self) -> io::Result<f64> {
-    let bytes = self.read_bytes_tolerant(8)?;
-    if bytes.len() < 8 {
-      return Err(io::Error::new(
-        io::ErrorKind::UnexpectedEof,
-        format!("Expected 8 bytes for f64 but got {} bytes", bytes.len()),
-      ));
-    }
-    Ok(LittleEndian::read_f64(&bytes))
-  }
+/// Maximum byte length allowed for a single UE `FString` (16 MiB).
+pub const MAX_FSTRING_BYTES: usize = 16 * 1024 * 1024;
 
-  /// Read exactly n bytes
-  fn read_bytes(&mut self, count: usize) -> io::Result<Vec<u8>> {
-    if count == 0 {
-      return Ok(Vec::new());
-    }
-    // Use tolerant reading to handle EOF gracefully
-    self.read_bytes_tolerant(count)
-  }
-
-  /// Read up to n bytes, returning whatever is available (like .NET BinaryReader.ReadBytes)
-  /// This method handles partial reads gracefully and doesn't fail on EOF
-  fn read_bytes_available(&mut self, count: usize) -> io::Result<Vec<u8>> {
-    if count == 0 {
-      return Ok(Vec::new());
-    }
-    let mut buf = vec![0u8; count];
-    let bytes_read = self.read(&mut buf)?;
-    buf.truncate(bytes_read);
-    Ok(buf)
-  }
-
-  /// Read exactly n bytes, but handle EOF gracefully by returning available bytes
-  fn read_bytes_tolerant(&mut self, count: usize) -> io::Result<Vec<u8>> {
-    if count == 0 {
-      return Ok(Vec::new());
-    }
-    let mut buf = vec![0u8; count];
-    let mut total_read = 0;
-    
-    while total_read < count {
-      match self.read(&mut buf[total_read..]) {
-        Ok(0) => break, // EOF reached
-        Ok(n) => total_read += n,
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-        Err(e) => return Err(e),
-      }
-    }
-    
-    buf.truncate(total_read);
-    Ok(buf)
-  }
-
-  /// Read a GUID (UUID) stored as 4 uint32 segments in Big Endian
-  fn guid(&mut self) -> io::Result<Uuid> {
-    let mut data = [0u32; 4];
-    for i in 0..4 {
-      let bytes = self.read_bytes_tolerant(4)?;
-      if bytes.len() < 4 {
-        return Err(io::Error::new(
-          io::ErrorKind::UnexpectedEof,
-          format!("Expected 4 bytes for GUID segment {} but got {} bytes", i, bytes.len()),
-        ));
-      }
-      data[i] = byteorder::BigEndian::read_u32(&bytes);
-    }
-    let mut guid_bytes = [0u8; 16];
-    for i in 0..4 {
-      LittleEndian::write_u32(&mut guid_bytes[i * 4..(i + 1) * 4], data[i]);
-    }
-    Ok(Uuid::from_bytes(guid_bytes))
-  }
-
-  /// Peek n bytes without advancing the reader
-  fn peek(&mut self, n: usize) -> io::Result<Vec<u8>> {
-    let pos = self.stream_position()?;
-    let bytes = self.read_bytes(n)?;
-    self.seek(SeekFrom::Start(pos))?;
-    Ok(bytes)
-  }
-
-  /// Unreal's FString (signed 32-bit length; negative = UTF-16 LE)
-  fn fstring(&mut self) -> io::Result<String> {
-    let len = self.i32()?;
-    if len == 0 {
-      return Ok(String::new());
-    }
-
-    if len < 0 {
-      let chars_with_null = (-len) as usize;
-      let bytes_to_read = chars_with_null.checked_mul(2).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "wide string length overflow")
-      })?;
-
-      const MAX_REASONABLE_STRING_LENGTH_BYTES: usize = 1024 * 1024 * 1024;
-      if bytes_to_read > MAX_REASONABLE_STRING_LENGTH_BYTES {
-        return Err(io::Error::new(
-          io::ErrorKind::InvalidData,
-          format!(
-            "String length ({}) exceeds maximum allowed size of {} bytes",
-            bytes_to_read, MAX_REASONABLE_STRING_LENGTH_BYTES
-          ),
-        ));
-      }
-
-      let buf = self.read_bytes_tolerant(bytes_to_read)?;
-      if buf.len() < bytes_to_read {
-        return Err(io::Error::new(
-          io::ErrorKind::UnexpectedEof,
-          format!("Expected {} bytes for string but got {} bytes", bytes_to_read, buf.len()),
-        ));
-      }
-
-      let mut utf16: Vec<u16> = Vec::with_capacity(chars_with_null);
-      let mut i = 0usize;
-      while i + 1 < buf.len() {
-        let v = LittleEndian::read_u16(&buf[i..i + 2]);
-        utf16.push(v);
-        i += 2;
-      }
-
-      let slice_len = utf16.len().saturating_sub(1);
-      let s = String::from_utf16_lossy(&utf16[..slice_len]);
-      return Ok(s);
-    } else {
-      let len_u = len as usize;
-      const MAX_REASONABLE_STRING_LENGTH_BYTES: usize = 1024 * 1024 * 1024;
-      if len_u > MAX_REASONABLE_STRING_LENGTH_BYTES {
-        return Err(io::Error::new(
-          io::ErrorKind::InvalidData,
-          format!(
-            "String length ({}) exceeds maximum allowed size of {} bytes",
-            len_u, MAX_REASONABLE_STRING_LENGTH_BYTES
-          ),
-        ));
-      }
-
-      let buf = self.read_bytes_tolerant(len_u)?;
-      if buf.len() < len_u {
-        return Err(io::Error::new(
-          io::ErrorKind::UnexpectedEof,
-          format!("Expected {} bytes for string but got {} bytes", len_u, buf.len()),
-        ));
-      }
-
-      let slice_len = if !buf.is_empty() && *buf.last().unwrap() == 0 { buf.len() - 1 } else { buf.len() };
-      let s = String::from_utf8_lossy(&buf[..slice_len]).to_string();
-      return Ok(s);
-    }
-  }
-
-  fn fstring_array(&mut self) -> io::Result<Vec<String>> {
-    let len = self.u32()? as usize;
-    let mut strings = Vec::with_capacity(len);
-    for _ in 0..len {
-      strings.push(self.fstring()?);
-    }
-    Ok(strings)
-  }
-
-  fn skip(&mut self, bytes: u64) -> io::Result<()> {
-    self.seek(SeekFrom::Current(bytes as i64))?;
-    Ok(())
-  }
+/// Zero-copy cursor over `&[u8]` with overflow-checked bounds and UE primitive helpers.
+#[derive(Debug, Clone)]
+pub struct SliceReader<'a> {
+    data: &'a [u8],
+    pos: usize,
 }
 
-impl<T: Read + Seek + ?Sized> ReadExt for T {}
+impl<'a> SliceReader<'a> {
+    /// Creates a new `SliceReader` starting at offset `0`.
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    /// Returns the current byte offset within this slice.
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// Returns the total length of the underlying slice.
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Returns the number of unread bytes remaining.
+    pub fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    /// Returns `true` when no unread bytes remain.
+    pub fn is_empty(&self) -> bool {
+        self.remaining() == 0
+    }
+
+    /// Borrows `len` bytes and advances the cursor, or returns `UnexpectedEof`.
+    pub fn read_slice(&mut self, len: usize) -> Result<&'a [u8], ManifestError> {
+        let end = self.pos.checked_add(len).ok_or_else(|| {
+            ManifestError::Invalid(format!(
+                "read length overflow at offset {} (len={})",
+                self.pos, len
+            ))
+        })?;
+        if end > self.data.len() {
+            return Err(ManifestError::UnexpectedEof(format!(
+                "needed {} bytes at offset {}, only {} remaining",
+                len,
+                self.pos,
+                self.remaining()
+            )));
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    /// Slices out a bounded sub-section without copying and advances the outer cursor past it.
+    pub fn sub_reader(&mut self, len: usize) -> Result<SliceReader<'a>, ManifestError> {
+        let slice = self.read_slice(len)?;
+        Ok(SliceReader::new(slice))
+    }
+
+    /// Skips `len` bytes forward.
+    pub fn skip(&mut self, len: usize) -> Result<(), ManifestError> {
+        self.read_slice(len)?;
+        Ok(())
+    }
+
+    /// Reads an unsigned 8-bit integer.
+    pub fn u8(&mut self) -> Result<u8, ManifestError> {
+        Ok(self.read_slice(1)?[0])
+    }
+
+    /// Reads a boolean encoded as a non-zero byte.
+    pub fn bool(&mut self) -> Result<bool, ManifestError> {
+        Ok(self.u8()? != 0)
+    }
+
+    /// Reads a little-endian signed 32-bit integer.
+    pub fn i32(&mut self) -> Result<i32, ManifestError> {
+        let b: [u8; 4] = self
+            .read_slice(4)?
+            .try_into()
+            .expect("read_slice(4) returns 4 bytes");
+        Ok(i32::from_le_bytes(b))
+    }
+
+    /// Reads a little-endian unsigned 32-bit integer.
+    pub fn u32(&mut self) -> Result<u32, ManifestError> {
+        let b: [u8; 4] = self
+            .read_slice(4)?
+            .try_into()
+            .expect("read_slice(4) returns 4 bytes");
+        Ok(u32::from_le_bytes(b))
+    }
+
+    /// Reads a little-endian signed 64-bit integer.
+    pub fn i64(&mut self) -> Result<i64, ManifestError> {
+        let b: [u8; 8] = self
+            .read_slice(8)?
+            .try_into()
+            .expect("read_slice(8) returns 8 bytes");
+        Ok(i64::from_le_bytes(b))
+    }
+
+    /// Reads a little-endian unsigned 64-bit integer.
+    pub fn u64(&mut self) -> Result<u64, ManifestError> {
+        let b: [u8; 8] = self
+            .read_slice(8)?
+            .try_into()
+            .expect("read_slice(8) returns 8 bytes");
+        Ok(u64::from_le_bytes(b))
+    }
+
+    /// Reads a UE `FGuid` (4 little-endian `u32` words) and converts to standard big-endian UUID bytes.
+    pub fn fguid_bytes(&mut self) -> Result<[u8; 16], ManifestError> {
+        let raw = self.read_slice(16)?;
+        let a = u32::from_le_bytes(raw[0..4].try_into().expect("4 bytes"));
+        let b = u32::from_le_bytes(raw[4..8].try_into().expect("4 bytes"));
+        let c = u32::from_le_bytes(raw[8..12].try_into().expect("4 bytes"));
+        let d = u32::from_le_bytes(raw[12..16].try_into().expect("4 bytes"));
+
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&a.to_be_bytes());
+        out[4..8].copy_from_slice(&b.to_be_bytes());
+        out[8..12].copy_from_slice(&c.to_be_bytes());
+        out[12..16].copy_from_slice(&d.to_be_bytes());
+        Ok(out)
+    }
+
+    /// Reads a UE `FGuid` formatted as a lowercase hyphenated UUID string.
+    pub fn fguid_string(&mut self) -> Result<String, ManifestError> {
+        Ok(Uuid::from_bytes(self.fguid_bytes()?).to_string())
+    }
+
+    /// Reads a 20-byte SHA-1 digest as lowercase hex.
+    pub fn sha1_hex(&mut self) -> Result<String, ManifestError> {
+        Ok(hex::encode(self.read_slice(20)?))
+    }
+
+    /// Reads a 16-byte MD5 digest as lowercase hex.
+    pub fn md5_hex(&mut self) -> Result<String, ManifestError> {
+        Ok(hex::encode(self.read_slice(16)?))
+    }
+
+    /// Reads a 32-byte SHA-256 digest as lowercase hex.
+    pub fn sha256_hex(&mut self) -> Result<String, ManifestError> {
+        Ok(hex::encode(self.read_slice(32)?))
+    }
+
+    /// Reads an Unreal `FString` (signed `i32` length; negative = UTF-16 LE code units).
+    pub fn fstring(&mut self) -> Result<String, ManifestError> {
+        let len = self.i32()?;
+        if len == 0 {
+            return Ok(String::new());
+        }
+
+        if len < 0 {
+            let chars = len.unsigned_abs() as usize;
+            let byte_len = chars.checked_mul(2).ok_or_else(|| {
+                ManifestError::Invalid("wide FString length overflow".to_string())
+            })?;
+            if byte_len > MAX_FSTRING_BYTES {
+                return Err(ManifestError::Invalid(format!(
+                    "FString length ({} bytes) exceeds max allowed ({} bytes)",
+                    byte_len, MAX_FSTRING_BYTES
+                )));
+            }
+            if byte_len > self.remaining() {
+                return Err(ManifestError::UnexpectedEof(format!(
+                    "wide FString requires {} bytes, only {} remaining",
+                    byte_len,
+                    self.remaining()
+                )));
+            }
+
+            let bytes = self.read_slice(byte_len)?;
+            let mut units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            while units.last() == Some(&0) {
+                units.pop();
+            }
+            Ok(String::from_utf16_lossy(&units))
+        } else {
+            let byte_len = len as usize;
+            if byte_len > MAX_FSTRING_BYTES {
+                return Err(ManifestError::Invalid(format!(
+                    "FString length ({} bytes) exceeds max allowed ({} bytes)",
+                    byte_len, MAX_FSTRING_BYTES
+                )));
+            }
+            if byte_len > self.remaining() {
+                return Err(ManifestError::UnexpectedEof(format!(
+                    "FString requires {} bytes, only {} remaining",
+                    byte_len,
+                    self.remaining()
+                )));
+            }
+
+            let mut bytes = self.read_slice(byte_len)?;
+            while bytes.last() == Some(&0) {
+                bytes = &bytes[..bytes.len() - 1];
+            }
+            Ok(String::from_utf8_lossy(bytes).into_owned())
+        }
+    }
+
+    /// Reads a `TArray<FString>` with pre-allocation bounds checked against remaining bytes.
+    pub fn fstring_array(&mut self) -> Result<Vec<String>, ManifestError> {
+        let count = self.u32()? as usize;
+        // Each FString header is at least 4 bytes (an i32 length).
+        let min_bytes = count.checked_mul(4).ok_or_else(|| {
+            ManifestError::Invalid("FString array count overflow".to_string())
+        })?;
+        if min_bytes > self.remaining() {
+            return Err(ManifestError::Invalid(format!(
+                "FString array count ({}) exceeds remaining {} bytes",
+                count,
+                self.remaining()
+            )));
+        }
+
+        let mut strings = Vec::with_capacity(count);
+        for _ in 0..count {
+            strings.push(self.fstring()?);
+        }
+        Ok(strings)
+    }
+}

@@ -1,6 +1,9 @@
 pub mod chunk;
+pub mod custom_fields;
 pub mod file;
 pub mod flags;
 pub mod header;
+pub mod json_manifest;
 pub mod manifest;
 pub mod meta;
+pub mod options;

@@ -1,7 +1,7 @@
 name: CI
 env:
   DEBUG: napi:*
-  APP_NAME: package-template
+  APP_NAME: egdata-manifests-parser
   MACOSX_DEPLOYMENT_TARGET: '10.13'
   CARGO_INCREMENTAL: '1'
 permissions:
@@ -24,6 +24,34 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  check:
+    name: Rust Clippy, Tests & TypeCheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: setup pnpm
+        uses: pnpm/action-setup@v6
+      - name: Setup node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: pnpm
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy
+      - name: Install dependencies
+        run: pnpm install
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Rust tests
+        run: cargo test
+      - name: Build debug binding for type definitions
+        run: pnpm build:debug
+      - name: TypeScript check
+        run: pnpm exec tsc --noEmit && pnpm exec tsc --ignoreConfig --noEmit --skipLibCheck false --types node index.d.ts
+
   build:
     strategy:
       fail-fast: false
@@ -295,6 +323,7 @@ jobs:
     name: Publish
     runs-on: ubuntu-latest
     needs:
+      - check
       - build-freebsd
       - test-macOS-windows-binding
       - test-linux-binding
@@ -310,9 +339,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install
       - name: Build
-        run: |
-          pnpm build
-          pnpm postbuild
+        run: pnpm build
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:

@@ -1,628 +1,697 @@
-pub mod types {
-    pub mod chunk;
-    pub mod file;
-    pub mod flags;
-    pub mod header;
-    pub mod manifest;
-    pub mod meta;
-    pub mod json_manifest;
-}
-
-pub mod parser {
-    pub mod reader;
-}
-
 pub mod error;
+pub mod parser;
+pub mod types;
 
-// Re-export commonly used types
-pub use types::chunk::ChunkDataList;
-pub use types::file::FileManifestList;
+pub use types::chunk::{Chunk, ChunkDataList, ChunkPart};
+pub use types::custom_fields::CustomFields;
+pub use types::file::{EFileMetaFlags, FileManifest, FileManifestList};
 pub use types::header::ManifestHeader;
-pub use types::manifest::Manifest;
+pub use types::manifest::{Manifest, ManifestSummary};
 pub use types::meta::ManifestMeta;
+pub use types::options::{DEFAULT_MAX_DECOMPRESSED_SIZE, ParseOptions, ResolvedParseOptions};
 
 use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashMap},
     fs,
-    io::{Cursor, Seek},
     path::Path,
 };
 
 use error::ManifestError;
-use types::json_manifest::{JsonManifest, is_json_manifest};
-
-use hex;
-use log::{debug, error, info, warn};
-use miniz_oxide::inflate::decompress_to_vec_zlib;
+use log::{debug, info, warn};
+use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_zlib_with_limit};
+use napi::bindgen_prelude::Buffer;
 use napi_derive::napi;
+use parser::reader::SliceReader;
 use sha1::{Digest, Sha1};
 use tokio::fs as tokio_fs;
+use types::json_manifest::{JsonManifest, is_json_manifest};
 
-/// Read → verify → parse
+/// Reads and parses a manifest file synchronously with default options.
 pub fn load(path: impl AsRef<Path>) -> Result<Manifest, ManifestError> {
+    load_with_options(path, ResolvedParseOptions::default())
+}
+
+/// Reads and parses a manifest file synchronously with custom options.
+pub fn load_with_options(
+    path: impl AsRef<Path>,
+    options: ResolvedParseOptions,
+) -> Result<Manifest, ManifestError> {
     let buf = fs::read(&path)?;
-    process_manifest_data(buf)
+    process_manifest_data(&buf, &options)
 }
 
-/// Async version of load
+/// Reads and parses a manifest file asynchronously on a blocking worker thread.
 pub async fn load_async(path: impl AsRef<Path>) -> Result<Manifest, ManifestError> {
-    let buf = tokio_fs::read(&path).await?;
-    process_manifest_data(buf)
+    load_async_with_options(path, ResolvedParseOptions::default()).await
 }
 
-/// Process manifest data from a buffer
-fn process_manifest_data(buf: Vec<u8>) -> Result<Manifest, ManifestError> {
-    // Check if this is a JSON manifest first
-    if is_json_manifest(&buf) {
-        info!("Detected JSON manifest format");
-        let json_str = std::str::from_utf8(&buf)
-            .map_err(|e| ManifestError::Invalid(format!("Invalid UTF-8 in JSON manifest: {}", e)))?;
-        
-        let json_manifest = JsonManifest::from_str(json_str)?;
-        return json_manifest.to_manifest();
-    }
+/// Reads and parses a manifest file asynchronously with custom options.
+pub async fn load_async_with_options(
+    path: impl AsRef<Path>,
+    options: ResolvedParseOptions,
+) -> Result<Manifest, ManifestError> {
+    let buf = tokio_fs::read(&path).await?;
+    tokio::task::spawn_blocking(move || process_manifest_data(&buf, &options))
+        .await
+        .map_err(|e| ManifestError::Invalid(format!("async worker task failed: {}", e)))?
+}
 
-    // Otherwise, process as binary manifest
-    info!("Processing as binary manifest format");
-    let mut rdr = Cursor::new(&buf);
-    let header = ManifestHeader::read(&mut rdr)?;
+/// Parses a manifest from an in-memory byte slice with default options.
+pub fn parse_buffer(buf: &[u8]) -> Result<Manifest, ManifestError> {
+    process_manifest_data(buf, &ResolvedParseOptions::default())
+}
 
-    // ---------------------------------------------------------------- body
-    let payload_compressed = {
-        let start = header.header_size as usize;
-        let size = if header.is_compressed() {
-            header.data_size_compressed
-        } else {
-            header.data_size_uncompressed
-        };
-        let end = start + size as usize;
-        if start >= buf.len() || end > buf.len() {
-            return Err(ManifestError::Invalid("payload out of bounds".to_string()));
-        }
-        &buf[start..end]
+/// Parses a manifest from an in-memory byte slice with custom options.
+pub fn parse_buffer_with_options(
+    buf: &[u8],
+    options: ResolvedParseOptions,
+) -> Result<Manifest, ManifestError> {
+    process_manifest_data(buf, &options)
+}
+
+/// Reads and summarizes a manifest file synchronously.
+pub fn load_summary(
+    path: impl AsRef<Path>,
+    options: ResolvedParseOptions,
+) -> Result<ManifestSummary, ManifestError> {
+    let buf = fs::read(&path)?;
+    process_manifest_summary(&buf, &options)
+}
+
+/// Reads and summarizes a manifest file asynchronously.
+pub async fn load_summary_async(
+    path: impl AsRef<Path>,
+    options: ResolvedParseOptions,
+) -> Result<ManifestSummary, ManifestError> {
+    let buf = tokio_fs::read(&path).await?;
+    tokio::task::spawn_blocking(move || process_manifest_summary(&buf, &options))
+        .await
+        .map_err(|e| ManifestError::Invalid(format!("async worker task failed: {}", e)))?
+}
+
+/// Summarizes a manifest from an in-memory byte slice.
+pub fn parse_buffer_summary(
+    buf: &[u8],
+    options: ResolvedParseOptions,
+) -> Result<ManifestSummary, ManifestError> {
+    process_manifest_summary(buf, &options)
+}
+
+fn process_manifest_summary(
+    buf: &[u8],
+    options: &ResolvedParseOptions,
+) -> Result<ManifestSummary, ManifestError> {
+    let summary_opts = ResolvedParseOptions {
+        include_chunk_in_parts: false,
+        include_chunk_lookup: false,
+        ..*options
     };
+    let manifest = process_manifest_data(buf, &summary_opts)?;
 
-    // if header.is_encrypted() {
-    //     return Err(ManifestError::EncryptedManifest);
-    // }
-
-    let payload = if header.is_compressed() {
-        info!("Decompressing data...");
-        debug!("  Compressed size: {}", payload_compressed.len());
-        debug!(
-            "  Compressed data starts with: {:02x?}",
-            &payload_compressed[..std::cmp::min(16, payload_compressed.len())]
-        );
-
-        // Try to find zlib header
-        let mut offset = 0;
-        while offset < payload_compressed.len() - 2 {
-            if payload_compressed[offset] == 0x78
-                && (payload_compressed[offset + 1] == 0x01
-                    || payload_compressed[offset + 1] == 0x9C
-                    || payload_compressed[offset + 1] == 0xDA)
-            {
-                if offset == 0 {
-                    debug!("  Found zlib header at start");
-                } else {
-                    debug!("  Found zlib header at offset {}", offset);
-                }
-                break;
-            }
-            offset += 1;
-        }
-
-        if offset < payload_compressed.len() - 2 {
-            debug!("  Decompressing from offset {}", offset);
-            let decompression_result = decompress_to_vec_zlib(&payload_compressed[offset..]);
-            match decompression_result {
-                Ok(decompressed) => {
-                    debug!("  Decompression successful, got {} bytes", decompressed.len());
-                    decompressed
-                }
-                Err(e) => {
-                    error!("  Decompression failed: {}", e);
-                    return Err(ManifestError::Inflate(format!("decompression failed: {}", e)));
+    let mut tag_set = BTreeSet::new();
+    let file_count = if let Some(file_list) = &manifest.file_list {
+        for file in &file_list.file_manifest_list {
+            for tag in &file.install_tags {
+                if !tag.is_empty() {
+                    tag_set.insert(tag.clone());
                 }
             }
-        } else {
-            debug!("  No zlib header found in compressed data");
-            payload_compressed.to_vec()
         }
+        file_list.count
     } else {
-        // Try to find zlib header in uncompressed data
-        if payload_compressed.len() > 9
-            && payload_compressed[9] == 0x78
-            && (payload_compressed[10] == 0x01
-                || payload_compressed[10] == 0x9C
-                || payload_compressed[10] == 0xDA)
-        {
-            debug!("  Found zlib header at offset 9 in uncompressed data");
-            let compressed_data = &payload_compressed[9..];
-            debug!("  Decompressing {} bytes of data", compressed_data.len());
-            debug!(
-                "  Compressed data starts with: {:02x?}",
-                &compressed_data[..std::cmp::min(16, compressed_data.len())]
-            );
-            // FIX: Use explicit match instead of ?
-            match decompress_to_vec_zlib(compressed_data) {
-                Ok(data) => data,
-                Err(e) => {
-                    return Err(ManifestError::Inflate(format!(
-                        "decompression failed: {}",
-                        e
-                    )))
-                }
-            }
-        } else {
-            debug!("  No zlib header found, treating as uncompressed");
-            payload_compressed.to_vec()
-        }
+        0
     };
 
-    debug!("Payload length: {}", payload.len());
-    debug!(
-        "Payload starts with: {:02x?}",
-        &payload[..std::cmp::min(16, payload.len())]
-    );
+    let chunk_count = manifest.chunk_list.as_ref().map(|c| c.count).unwrap_or(0);
+    let is_compressed = manifest.header.is_compressed;
+    let is_encrypted = manifest.header.is_encrypted;
 
-    // Calculate SHA-1 of the payload
-    let mut hasher = Sha1::new();
-    hasher.update(&payload);
-    let payload_sha = hasher.finalize();
-    debug!("Payload SHA-1: {}", hex::encode(payload_sha));
-    debug!("Header SHA-1: {}", header.sha1_hash);
-
-    if hex::encode(payload_sha) != header.sha1_hash {
-        warn!("Warning: Payload SHA-1 does not match header SHA-1");
-    }
-
-    let mut cur = Cursor::new(payload.clone());
-
-    // --- Metadata Reading ---
-    let meta_start_pos = cur.position();
-    info!(
-        "\nReading metadata starting at position: {} (0x{:x})",
-        meta_start_pos, meta_start_pos
-    );
-
-    // Read metadata and process the result
-    let meta_result = ManifestMeta::read_meta(&mut cur);
-
-    // Map the result directly to Option<ManifestMeta> and handle side-effects
-    let meta: Option<ManifestMeta> = match meta_result {
-        Ok((parsed_meta, _)) => {
-            info!(
-                "Successfully parsed metadata. Data size: {} (0x{:x})",
-                parsed_meta.data_size, parsed_meta.data_size
-            );
-            Some(parsed_meta)
-        }
-        Err(e) => {
-            error!("Failed to parse metadata: {}", e);
-            None
-        }
-    };
-
-    // Always seek to the end of the metadata section based on the reported data size
-    if let Some(meta) = &meta {
-        let expected_meta_end_pos = meta_start_pos + meta.data_size as u64;
-        let current_pos = cur.position();
-        info!(
-            "Seeking to end of metadata section. Current: {} (0x{:x}), Expected: {} (0x{:x})",
-            current_pos, current_pos, expected_meta_end_pos, expected_meta_end_pos
-        );
-        cur.seek(std::io::SeekFrom::Start(expected_meta_end_pos))?;
-    }
-
-    // --- Chunk List Reading ---
-    let chunk_list_start_pos = cur.position();
-    info!(
-        "\nReading chunk list starting at position: {} (0x{:x})",
-        chunk_list_start_pos, chunk_list_start_pos
-    );
-
-    let chunk_list = ChunkDataList::read(&mut cur)?;
-
-    // --- File List Reading ---
-    let file_list_start_pos = cur.position();
-    info!(
-        "\nReading file list starting at position: {} (0x{:x})",
-        file_list_start_pos, file_list_start_pos
-    );
-
-    let file_list = FileManifestList::read(&mut cur, &chunk_list)?;
-
-    Ok(Manifest {
-        header,
-        meta,
-        chunk_list: Some(chunk_list),
-        file_list: Some(file_list),
+    Ok(ManifestSummary {
+        format: manifest.format,
+        header: manifest.header,
+        meta: manifest.meta,
+        custom_fields: manifest.custom_fields,
+        chunk_count,
+        file_count,
+        download_size: manifest.download_size,
+        install_size: manifest.install_size,
+        install_tags: tag_set.into_iter().collect(),
+        is_compressed,
+        is_encrypted,
+        sha1_verified: manifest.sha1_verified,
     })
 }
 
-// NAPI-RS exports
-use napi::{bindgen_prelude::Buffer, Result as NapiResult};
+fn process_manifest_data(
+    buf: &[u8],
+    options: &ResolvedParseOptions,
+) -> Result<Manifest, ManifestError> {
+    if is_json_manifest(buf) {
+        info!("Detected JSON manifest format");
+        let mut json_bytes = buf;
+        if json_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            json_bytes = &json_bytes[3..];
+        }
+        let json_str = std::str::from_utf8(json_bytes).map_err(|e| {
+            ManifestError::Invalid(format!("invalid UTF-8 in JSON manifest: {}", e))
+        })?;
+        let json_manifest = JsonManifest::parse(json_str)?;
+        return json_manifest.to_manifest(buf, options);
+    }
 
-/// Parse an Epic Games manifest file synchronously
-#[napi]
-pub fn parse_manifest_sync(path: String) -> NapiResult<Manifest> {
-    load(path).map_err(|e| napi::Error::from_reason(e.to_string()))
+    info!("Processing as binary manifest format");
+    let mut rdr = SliceReader::new(buf);
+    let header = ManifestHeader::read(&mut rdr)?;
+
+    let payload_size = if header.is_compressed {
+        header.data_size_compressed as usize
+    } else {
+        header.data_size_uncompressed as usize
+    };
+    let payload_raw = rdr.read_slice(payload_size)?;
+
+    let payload: Cow<'_, [u8]> = if header.is_compressed {
+        let declared_uncompressed = header.data_size_uncompressed as usize;
+        if declared_uncompressed > options.max_decompressed_size {
+            return Err(ManifestError::SizeLimitExceeded {
+                limit: options.max_decompressed_size,
+                actual: declared_uncompressed,
+            });
+        }
+
+        let decompressed =
+            decompress_to_vec_zlib_with_limit(payload_raw, options.max_decompressed_size)
+                .map_err(|e| match e.status {
+                    TINFLStatus::HasMoreOutput => ManifestError::SizeLimitExceeded {
+                        limit: options.max_decompressed_size,
+                        actual: declared_uncompressed.max(options.max_decompressed_size + 1),
+                    },
+                    _ => ManifestError::Inflate(e.to_string()),
+                })?;
+
+        debug!("Decompressed payload: {} bytes", decompressed.len());
+        Cow::Owned(decompressed)
+    } else {
+        Cow::Borrowed(payload_raw)
+    };
+
+    let actual_sha = hex::encode(Sha1::digest(payload.as_ref()));
+    let sha1_verified = actual_sha == header.sha1_hash;
+    if !sha1_verified {
+        if options.verify_sha1 {
+            return Err(ManifestError::Sha1Mismatch {
+                expected: header.sha1_hash.clone(),
+                actual: actual_sha,
+            });
+        }
+        warn!(
+            "Payload SHA-1 mismatch (expected {}, got {})",
+            header.sha1_hash, actual_sha
+        );
+    }
+
+    let mut cur = SliceReader::new(payload.as_ref());
+
+    let meta = ManifestMeta::read(&mut cur)?;
+    let (chunk_list, guid_map) = ChunkDataList::read(&mut cur, options.include_chunk_lookup)?;
+    let file_list = FileManifestList::read(
+        &mut cur,
+        &guid_map,
+        &chunk_list.elements,
+        options.include_chunk_in_parts,
+    )?;
+
+    let custom_fields = if cur.remaining() >= 4 {
+        CustomFields::read(&mut cur)?
+    } else {
+        HashMap::new()
+    };
+
+    let mut download_size: i64 = 0;
+    for chunk in &chunk_list.elements {
+        download_size = download_size
+            .checked_add(chunk.file_size)
+            .ok_or_else(|| ManifestError::Invalid("download_size overflow".to_string()))?;
+    }
+
+    let mut install_size: i64 = 0;
+    for file in &file_list.file_manifest_list {
+        install_size = install_size
+            .checked_add(file.file_size)
+            .ok_or_else(|| ManifestError::Invalid("install_size overflow".to_string()))?;
+    }
+
+    Ok(Manifest {
+        format: "binary".to_string(),
+        header,
+        meta: Some(meta),
+        chunk_list: Some(chunk_list),
+        file_list: Some(file_list),
+        custom_fields,
+        download_size,
+        install_size,
+        sha1_verified,
+    })
 }
 
-/// Parse an Epic Games manifest file asynchronously
+fn to_napi_err(err: ManifestError) -> napi::Error {
+    napi::Error::from_reason(err.to_string())
+}
+
+/// Parse an Epic Games manifest file synchronously.
 #[napi]
-pub async fn parse_manifest_async(path: String) -> NapiResult<Manifest> {
-    load_async(path)
+pub fn parse_manifest_sync(path: String, options: Option<ParseOptions>) -> napi::Result<Manifest> {
+    let resolved = ParseOptions::resolve(options);
+    load_with_options(path, resolved).map_err(to_napi_err)
+}
+
+/// Parse an Epic Games manifest file asynchronously.
+#[napi]
+pub async fn parse_manifest_async(
+    path: String,
+    options: Option<ParseOptions>,
+) -> napi::Result<Manifest> {
+    let resolved = ParseOptions::resolve(options);
+    load_async_with_options(path, resolved)
         .await
-        .map_err(|e| napi::Error::from_reason(e.to_string()))
+        .map_err(to_napi_err)
 }
 
-/// Parse manifest data from a buffer
+/// Parse manifest data synchronously from an in-memory Buffer.
 #[napi]
-pub fn parse_manifest_buffer(buffer: Buffer) -> NapiResult<Manifest> {
-    let data: Vec<u8> = buffer.to_vec();
-    process_manifest_data(data).map_err(|e| napi::Error::from_reason(e.to_string()))
+pub fn parse_manifest_buffer(
+    buffer: Buffer,
+    options: Option<ParseOptions>,
+) -> napi::Result<Manifest> {
+    let resolved = ParseOptions::resolve(options);
+    parse_buffer_with_options(buffer.as_ref(), resolved).map_err(to_napi_err)
+}
+
+/// Parse manifest data asynchronously from an in-memory Buffer without blocking the event loop.
+#[napi]
+pub async fn parse_manifest_buffer_async(
+    buffer: Buffer,
+    options: Option<ParseOptions>,
+) -> napi::Result<Manifest> {
+    let data = buffer.to_vec();
+    let resolved = ParseOptions::resolve(options);
+    tokio::task::spawn_blocking(move || process_manifest_data(&data, &resolved))
+        .await
+        .map_err(|e| napi::Error::from_reason(format!("async worker task failed: {}", e)))?
+        .map_err(to_napi_err)
+}
+
+/// Parse a lightweight manifest summary from a file path synchronously.
+#[napi]
+pub fn parse_manifest_summary_sync(
+    path: String,
+    options: Option<ParseOptions>,
+) -> napi::Result<ManifestSummary> {
+    let resolved = ParseOptions::resolve(options);
+    load_summary(path, resolved).map_err(to_napi_err)
+}
+
+/// Parse a lightweight manifest summary from a file path asynchronously.
+#[napi]
+pub async fn parse_manifest_summary_async(
+    path: String,
+    options: Option<ParseOptions>,
+) -> napi::Result<ManifestSummary> {
+    let resolved = ParseOptions::resolve(options);
+    load_summary_async(path, resolved)
+        .await
+        .map_err(to_napi_err)
+}
+
+/// Parse a lightweight manifest summary synchronously from an in-memory Buffer.
+#[napi]
+pub fn parse_manifest_buffer_summary(
+    buffer: Buffer,
+    options: Option<ParseOptions>,
+) -> napi::Result<ManifestSummary> {
+    let resolved = ParseOptions::resolve(options);
+    parse_buffer_summary(buffer.as_ref(), resolved).map_err(to_napi_err)
+}
+
+/// Parse a lightweight manifest summary asynchronously from an in-memory Buffer.
+#[napi]
+pub async fn parse_manifest_buffer_summary_async(
+    buffer: Buffer,
+    options: Option<ParseOptions>,
+) -> napi::Result<ManifestSummary> {
+    let data = buffer.to_vec();
+    let resolved = ParseOptions::resolve(options);
+    tokio::task::spawn_blocking(move || process_manifest_summary(&data, &resolved))
+        .await
+        .map_err(|e| napi::Error::from_reason(format!("async worker task failed: {}", e)))?
+        .map_err(to_napi_err)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::error::Error;
 
     #[test]
-    fn test_parse_manifest() {
+    fn test_parse_small_manifest() {
         let manifest_path = PathBuf::from("test-manifests/valid-small.manifest");
-        let manifest = load(&manifest_path).expect("Failed to load manifest");
+        let manifest = load(&manifest_path).expect("Failed to load small manifest");
 
-        // Basic validation
-        assert!(!manifest.header.sha1_hash.is_empty());
-        assert!(manifest.meta.is_some());
+        assert_eq!(manifest.format, "binary");
+        assert!(manifest.sha1_verified);
+        assert_eq!(manifest.header.version, 17);
+        assert!(manifest.header.is_compressed);
+        assert!(!manifest.header.is_encrypted);
 
-        // Print some basic info
-        println!("Manifest version: {}", manifest.header.version);
-        if let Some(meta) = &manifest.meta {
-            println!("App name: {}", meta.app_name);
-            println!("Build version: {}", meta.build_version);
-        }
+        let meta = manifest.meta.expect("Meta should be present");
+        assert_eq!(meta.app_name, "525aa0efd70f4399b9f64bcd2a5b38c7");
+        assert_eq!(meta.build_version, "1.5.1");
 
-        // Validate chunk and file lists
-        assert!(manifest.chunk_list.is_some());
-        assert!(manifest.file_list.is_some());
+        let chunks = manifest.chunk_list.expect("Chunk list should be present");
+        assert_eq!(chunks.count, 350);
+        assert_eq!(chunks.elements.len(), 350);
+        assert!(chunks.chunk_lookup.is_none());
 
-        if let Some(file_list) = &manifest.file_list {
-            println!("Number of files: {}", file_list.count);
-        }
+        let files = manifest.file_list.expect("File list should be present");
+        assert_eq!(files.count, 126);
+        assert_eq!(files.file_manifest_list.len(), 126);
+        assert!(manifest.download_size > 0);
+        assert!(manifest.install_size >= manifest.download_size);
     }
 
     #[test]
     fn test_parse_json_manifest() {
-        use std::fs::File;
-        use std::io::Read;
-        
-        let file_path = "test-manifests/valid-json-format.manifest";
-        
-        // Read the JSON manifest file
-        let mut file = File::open(file_path).expect("Failed to open JSON manifest file");
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer).expect("Failed to read JSON manifest file");
-        
-        println!("JSON manifest file size: {} bytes", buffer.len());
-        
-        // Test JSON manifest parsing
-        match process_manifest_data(buffer) {
-            Ok(manifest) => {
-                println!("✅ Successfully parsed JSON manifest!");
-                println!("Header version: {}", manifest.header.version);
-                if let Some(meta) = &manifest.meta {
-                    println!("App name: {}", meta.app_name);
-                    println!("Build version: {}", meta.build_version);
-                    println!("Launch exe: {}", meta.launch_exe);
-                }
-                if let Some(chunk_list) = &manifest.chunk_list {
-                    println!("Chunk count: {}", chunk_list.count);
-                }
-                if let Some(file_list) = &manifest.file_list {
-                     println!("File count: {}", file_list.count);
-                     if !file_list.file_manifest_list.is_empty() {
-                         println!("First file: {}", file_list.file_manifest_list[0].filename);
-                     }
-                 }
-                // Verify that we have successfully parsed all components
-                assert!(manifest.meta.is_some(), "Metadata should be parsed");
-                assert!(manifest.chunk_list.is_some(), "Chunk list should be parsed");
-                assert!(manifest.file_list.is_some(), "File list should be parsed");
-            }
-            Err(e) => {
-                panic!("JSON manifest parsing should succeed, but got error: {}", e);
-            }
-        }
+        let manifest = load("test-manifests/valid-json-format.manifest")
+            .expect("JSON manifest parsing should succeed");
+
+        assert_eq!(manifest.format, "json");
+        assert!(manifest.sha1_verified);
+        assert_eq!(manifest.header.version, 13);
+
+        let meta = manifest.meta.expect("Metadata should be parsed");
+        assert!(!meta.is_file_data);
+        assert_eq!(meta.app_name, "32dbb6444ce14e9198129b746c0d056f");
+        assert_eq!(meta.build_version, "1.4.30.0");
+        assert_eq!(meta.launch_exe, "TheFalconeer.exe");
+
+        let chunks = manifest.chunk_list.expect("Chunk list should be parsed");
+        assert_eq!(chunks.count, 1172);
+
+        let files = manifest.file_list.expect("File list should be parsed");
+        assert_eq!(files.count, 92);
+        assert_eq!(
+            files.file_manifest_list[0].filename,
+            "MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll"
+        );
+        // 3 * 1 MiB (1048576) + 773632 ("000206011000") = 3,919,360 bytes
+        assert_eq!(files.file_manifest_list[0].file_size, 3_919_360);
+        assert!(manifest.download_size > 0);
+        assert!(manifest.install_size > manifest.download_size);
     }
 
     #[test]
-    fn test_parse_manifest_with_limited_reader_protection() {
-        use std::fs::File;
-        use std::io::Read;
-        
-        let file_path = "test-manifests/valid-small.manifest";
-        
-        // Read the file
-        let mut file = File::open(file_path).expect("Failed to open file");
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer).expect("Failed to read file");
-        
-        println!("File size: {} bytes", buffer.len());
-        
-        // Test that the LimitedReader approach successfully prevents EOF errors
-        // and allows proper parsing of manifest files
-        match process_manifest_data(buffer) {
-            Ok(manifest) => {
-                println!("✅ Successfully parsed manifest with LimitedReader protection!");
-                println!("Header version: {}", manifest.header.version);
-                if let Some(meta) = &manifest.meta {
-                    println!("Meta data size: {}", meta.data_size);
-                }
-                if let Some(chunk_list) = &manifest.chunk_list {
-                    println!("Chunk count: {}", chunk_list.count);
-                }
-                if let Some(file_list) = &manifest.file_list {
-                    println!("File count: {}", file_list.count);
-                }
-                // Verify that we have successfully parsed all components
-                assert!(manifest.meta.is_some(), "Metadata should be parsed");
-                assert!(manifest.chunk_list.is_some(), "Chunk list should be parsed");
-                assert!(manifest.file_list.is_some(), "File list should be parsed");
-            }
-            Err(e) => {
-                panic!("Manifest parsing should succeed with LimitedReader protection, but got error: {}", e);
-            }
-        }
+    fn test_parse_missing_install_size_json_manifest() {
+        let manifest = load("test-manifests/missing-install-size.manifest")
+            .expect("missing-install-size JSON manifest should parse");
+
+        assert_eq!(manifest.format, "json");
+        assert!(manifest.header.version > 0);
+        assert!(manifest.download_size > 0);
+        assert!(manifest.install_size > 0);
+        assert!(manifest.download_size <= manifest.install_size);
     }
 
-    #[tokio::test]
-    async fn test_parse_manifest_async() {
-        let manifest_path = PathBuf::from("test-manifests/valid-small.manifest");
-        let manifest = load_async(&manifest_path)
-            .await
-            .expect("Failed to load manifest");
+    #[test]
+    fn test_corrupted_large_no_10k_desync() {
+        let manifest = load("test-manifests/corrupted-large.manifest")
+            .expect("corrupted-large.manifest should parse cleanly without desync");
 
-        // Basic validation
-        assert!(!manifest.header.sha1_hash.is_empty());
-        assert!(manifest.meta.is_some());
+        assert!(manifest.sha1_verified);
+        let chunks = manifest.chunk_list.expect("chunks");
+        assert_eq!(chunks.count, 110_731);
 
-        // Print some basic info
-        println!("Manifest version: {}", manifest.header.version);
-        if let Some(meta) = &manifest.meta {
-            println!("App name: {}", meta.app_name);
-            println!("Build version: {}", meta.build_version);
-        }
+        let files = manifest.file_list.expect("files");
+        assert_eq!(files.count, 84);
+        assert_eq!(files.file_manifest_list.len(), 84);
 
-        // Validate chunk and file lists
-        assert!(manifest.chunk_list.is_some());
-        assert!(manifest.file_list.is_some());
-
-        if let Some(file_list) = &manifest.file_list {
-            println!("Number of files: {}", file_list.count);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_sync_vs_async_manifest_loading() {
-        let manifest_path = PathBuf::from("test-manifests/valid-small.manifest");
-
-        // Load manifest using both methods
-        let sync_manifest = load(&manifest_path).expect("Failed to load manifest synchronously");
-        let async_manifest = load_async(&manifest_path)
-            .await
-            .expect("Failed to load manifest asynchronously");
-
-        // Compare headers
-        assert_eq!(sync_manifest.header.version, async_manifest.header.version);
-        assert_eq!(
-            sync_manifest.header.sha1_hash,
-            async_manifest.header.sha1_hash
-        );
-        assert_eq!(
-            sync_manifest.header.header_size,
-            async_manifest.header.header_size
-        );
-        assert_eq!(
-            sync_manifest.header.data_size_compressed,
-            async_manifest.header.data_size_compressed
-        );
-        assert_eq!(
-            sync_manifest.header.data_size_uncompressed,
-            async_manifest.header.data_size_uncompressed
-        );
-
-        // Compare metadata
-        assert_eq!(
-            sync_manifest.meta.as_ref().map(|m| &m.app_name),
-            async_manifest.meta.as_ref().map(|m| &m.app_name)
-        );
-        assert_eq!(
-            sync_manifest.meta.as_ref().map(|m| &m.build_version),
-            async_manifest.meta.as_ref().map(|m| &m.build_version)
-        );
-
-        // Compare chunk lists
-        let sync_chunks = sync_manifest
-            .chunk_list
-            .as_ref()
-            .expect("Sync manifest missing chunk list");
-        let async_chunks = async_manifest
-            .chunk_list
-            .as_ref()
-            .expect("Async manifest missing chunk list");
-        assert_eq!(sync_chunks.count, async_chunks.count);
-        assert_eq!(sync_chunks.elements.len(), async_chunks.elements.len());
-
-        // Compare file lists
-        let sync_files = sync_manifest
-            .file_list
-            .as_ref()
-            .expect("Sync manifest missing file list");
-        let async_files = async_manifest
-            .file_list
-            .as_ref()
-            .expect("Async manifest missing file list");
-        assert_eq!(sync_files.count, async_files.count);
-        assert_eq!(
-            sync_files.file_manifest_list.len(),
-            async_files.file_manifest_list.len()
-        );
-
-        // Compare individual files
-        for (sync_file, async_file) in sync_files
+        // Previously 79 of 84 files were dropped with file_size == 0 due to the 10k chunk limit.
+        let empty_files = files
             .file_manifest_list
             .iter()
-            .zip(async_files.file_manifest_list.iter())
+            .filter(|f| f.file_size == 0)
+            .count();
+        assert_eq!(empty_files, 0, "no files should be dropped");
+        assert!(
+            manifest.install_size > 100_000_000_000,
+            "install_size should exceed 100 GB, got {}",
+            manifest.install_size
+        );
+        assert!(files.file_manifest_list[0].md5_hash.is_some());
+        assert!(files.file_manifest_list[0].sha256_hash.is_some());
+    }
+
+    #[test]
+    fn test_truncated_recoverable_no_10k_desync() {
+        let manifest = load("test-manifests/truncated-recoverable.manifest")
+            .expect("truncated-recoverable.manifest should parse cleanly without desync");
+
+        assert!(manifest.sha1_verified);
+        let chunks = manifest.chunk_list.expect("chunks");
+        assert_eq!(chunks.count, 24_094);
+
+        let files = manifest.file_list.expect("files");
+        assert_eq!(files.count, 90);
+        let empty_files = files
+            .file_manifest_list
+            .iter()
+            .filter(|f| f.file_size == 0)
+            .count();
+        assert_eq!(empty_files, 0, "no files should be dropped");
+        assert!(
+            manifest.install_size > 20_000_000_000,
+            "install_size should exceed 20 GB, got {}",
+            manifest.install_size
+        );
+    }
+
+    #[test]
+    fn test_ds2_v24_manifest() {
+        let manifest = load("test-manifests/ds2.manifest").expect("ds2.manifest should parse");
+
+        assert_eq!(manifest.header.header_size, 73);
+        assert_eq!(manifest.header.version, 24);
+        assert!(manifest.header.is_encrypted);
+        assert!(manifest.header.manifest_guid.is_some());
+        assert!(manifest.header.encryption_key_guid.is_some());
+        assert!(manifest.sha1_verified);
+
+        let chunks = manifest.chunk_list.expect("chunks");
+        assert_eq!(chunks.count, 125_764);
+        assert!(chunks.elements[0].chunk_key_guid.is_some());
+
+        let files = manifest.file_list.expect("files");
+        assert_eq!(files.count, 274);
+        assert!(files.file_manifest_list[0].md5_hash.is_some());
+        assert!(files.file_manifest_list[0].sha256_hash.is_some());
+        assert!(
+            files
+                .file_manifest_list
+                .iter()
+                .any(|f| f.mime_type.is_some())
+        );
+    }
+
+    #[test]
+    fn test_zoeti_utf16_and_v2_fields() {
+        let manifest = load("test-manifests/zoeti.manifest").expect("zoeti.manifest should parse");
+
+        let meta = manifest.meta.expect("meta");
+        assert_eq!(meta.app_name, "71d86610f6d4447086528778da3c384e");
+        assert_eq!(meta.build_version, "1.2.4_PC");
+
+        let files = manifest.file_list.expect("files");
+        assert_eq!(files.count, 114);
+        assert!(files.file_manifest_list[0].md5_hash.is_some());
+        assert!(files.file_manifest_list[0].sha256_hash.is_some());
+        assert!(
+            files
+                .file_manifest_list
+                .iter()
+                .any(|f| f.mime_type.is_some())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sync_vs_async_and_summary() {
+        let path = PathBuf::from("test-manifests/3C235607C6AE5B1F2B3F3F78393D0EF1.manifest");
+        let sync_manifest = load(&path).expect("sync load");
+        let async_manifest = load_async(&path).await.expect("async load");
+        let summary = load_summary(&path, ResolvedParseOptions::default()).expect("summary");
+
+        assert_eq!(sync_manifest.header.sha1_hash, async_manifest.header.sha1_hash);
+        assert_eq!(sync_manifest.download_size, async_manifest.download_size);
+        assert_eq!(sync_manifest.install_size, async_manifest.install_size);
+        assert_eq!(summary.download_size, sync_manifest.download_size);
+        assert_eq!(summary.install_size, sync_manifest.install_size);
+        assert_eq!(summary.chunk_count, 42_574);
+        assert_eq!(summary.file_count, 23_717);
+    }
+
+    #[test]
+    fn test_all_local_manifest_files() {
+        let entries = fs::read_dir("test-manifests").expect("test-manifests dir");
+        let mut count = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("manifest") {
+                let manifest = load(&path).unwrap_or_else(|e| {
+                    panic!("Failed to parse {:?}: {}", path, e);
+                });
+                assert!(manifest.sha1_verified);
+                assert!(manifest.download_size > 0);
+                assert!(manifest.install_size > 0);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 8);
+    }
+
+    #[test]
+    fn test_fguid_endianness() {
+        // LE words: 0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00
+        let raw = [
+            0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55, 0xCC, 0xBB, 0xAA, 0x99, 0x00, 0xFF,
+            0xEE, 0xDD,
+        ];
+        let mut rdr = SliceReader::new(&raw);
+        let guid = rdr.fguid_string().expect("fguid");
+        assert_eq!(guid, "11223344-5566-7788-99aa-bbccddeeff00");
+    }
+
+    #[test]
+    fn test_safety_malformed_fstring_i32_min() {
+        let bytes = i32::MIN.to_le_bytes();
+        let mut rdr = SliceReader::new(&bytes);
+        let err = rdr.fstring().expect_err("i32::MIN must fail cleanly");
+        assert!(matches!(err, ManifestError::Invalid(_)));
+    }
+
+    #[test]
+    fn test_safety_malformed_fstring_array_oom() {
+        let bytes = u32::MAX.to_le_bytes();
+        let mut rdr = SliceReader::new(&bytes);
+        let err = rdr
+            .fstring_array()
+            .expect_err("0xFFFFFFFF array count must fail without OOM");
+        assert!(matches!(err, ManifestError::Invalid(_)));
+    }
+
+    #[test]
+    fn test_safety_short_compressed_payload_no_underflow() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x44BEC00Cu32.to_le_bytes()); // magic
+        buf.extend_from_slice(&41u32.to_le_bytes()); // header_size
+        buf.extend_from_slice(&100u32.to_le_bytes()); // uncompressed
+        buf.extend_from_slice(&1u32.to_le_bytes()); // compressed = 1 byte
+        buf.extend_from_slice(&[0u8; 20]); // sha1
+        buf.push(1); // stored_as = compressed
+        buf.extend_from_slice(&21u32.to_le_bytes()); // version
+        buf.push(0x78); // 1-byte truncated payload
+
+        let err = parse_buffer(&buf).expect_err("1-byte compressed payload must fail");
+        assert!(matches!(err, ManifestError::Inflate(_)));
+    }
+
+    #[test]
+    fn test_safety_max_decompressed_size_limit() {
+        let bytes = fs::read("test-manifests/valid-small.manifest").expect("read fixture");
+        let opts = ResolvedParseOptions {
+            max_decompressed_size: 1024,
+            ..Default::default()
+        };
+        let err = parse_buffer_with_options(&bytes, opts).expect_err("should exceed size limit");
+        assert!(matches!(err, ManifestError::SizeLimitExceeded { .. }));
+    }
+
+    #[test]
+    fn test_sha1_mismatch_enforcement_and_opt_out() {
+        let mut bytes = fs::read("test-manifests/valid-small.manifest").expect("read fixture");
+        // Corrupt one byte of the stored SHA-1 hash in the header (offset 16..36).
+        bytes[16] ^= 0xFF;
+
+        let err = parse_buffer(&bytes).expect_err("SHA-1 mismatch should fail by default");
+        assert!(matches!(err, ManifestError::Sha1Mismatch { .. }));
+
+        let opts = ResolvedParseOptions {
+            verify_sha1: false,
+            ..Default::default()
+        };
+        let manifest = parse_buffer_with_options(&bytes, opts)
+            .expect("verify_sha1: false should allow parsing");
+        assert!(!manifest.sha1_verified);
+    }
+
+    #[test]
+    fn test_json_blob_appid_and_missing_optional_fields() {
+        let json = br#"
         {
-            assert_eq!(sync_file.filename, async_file.filename);
-            assert_eq!(sync_file.symlink_target, async_file.symlink_target);
-            assert_eq!(sync_file.sha_hash, async_file.sha_hash);
-            assert_eq!(sync_file.chunk_parts.len(), async_file.chunk_parts.len());
-        }
+            "ManifestFileVersion": "012000000000",
+            "AppID": "195050153000",
+            "AppNameString": "UE_4.10",
+            "BuildVersionString": "4.10.4",
+            "FileManifestList": [
+                {
+                    "Filename": "Engine/Binaries/app.exe",
+                    "FileHash": "001002003004005006007008009010011012013014015016017018019020",
+                    "FileChunkParts": [
+                        {
+                            "Guid": "D9A2CDB5914901CFA4143A8E964ADD97",
+                            "Offset": "000000000000",
+                            "Size": "119118000000"
+                        }
+                    ]
+                }
+            ],
+            "ChunkHashList": {
+                "D9A2CDB5914901CFA4143A8E964ADD97": "001002003004005006007008"
+            },
+            "ChunkShaList": {
+                "D9A2CDB5914901CFA4143A8E964ADD97": "AABBCCDDEEFF00112233445566778899AABBCCDD"
+            },
+            "DataGroupList": {
+                "D9A2CDB5914901CFA4143A8E964ADD97": "012"
+            },
+            "ChunkFilesizeList": {
+                "D9A2CDB5914901CFA4143A8E964ADD97": "010020000000000000000000"
+            },
+            "CustomFields": {
+                "BuildLabel": "Live"
+            }
+        }"#;
 
-        println!("Sync and async manifest loading produced identical results!");
+        let manifest = parse_buffer(json).expect("JSON with blob AppID & omitted PrereqIds should parse");
+        assert_eq!(manifest.header.version, 12);
+        let meta = manifest.meta.expect("meta");
+        assert_eq!(meta.app_id, 10_040_003);
+        assert_eq!(manifest.custom_fields.get("BuildLabel").map(String::as_str), Some("Live"));
+
+        let files = manifest.file_list.expect("files");
+        // [119, 118, 0, 0] LE = 119 + 118 * 256 = 30,327
+        assert_eq!(files.file_manifest_list[0].file_size, 30_327);
+        let chunks = manifest.chunk_list.expect("chunks");
+        assert_eq!(chunks.elements[0].group, 12);
+        // [10, 20, 0, ...] LE = 10 + 20 * 256 = 5,130
+        assert_eq!(chunks.elements[0].file_size, 5_130);
     }
 
     #[test]
-    fn test_parse_failing_manifest() {
-        use std::fs::File;
-        use std::io::Read;
-        
-        let file_path = "test-manifests/corrupted-large.manifest";
-        
-        // Read the failing manifest file
-        let mut file = File::open(file_path).expect("Failed to open failing manifest file");
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer).expect("Failed to read failing manifest file");
-        
-        println!("Failing manifest file size: {} bytes", buffer.len());
-        
-        // Test failing manifest parsing to understand the error
-        match std::panic::catch_unwind(|| {
-            process_manifest_data(buffer)
-        }) {
-            Ok(Ok(manifest)) => {
-                println!("✅ Successfully parsed failing manifest!");
-                println!("Header version: {}", manifest.header.version);
-                if let Some(meta) = &manifest.meta {
-                    println!("App name: {}", meta.app_name);
-                    println!("Build version: {}", meta.build_version);
-                }
-                if let Some(chunk_list) = &manifest.chunk_list {
-                    println!("Chunk count: {}", chunk_list.count);
-                }
-                if let Some(file_list) = &manifest.file_list {
-                     println!("File count: {}", file_list.count);
-                }
-            }
-            Ok(Err(e)) => {
-                println!("❌ Failed to parse failing manifest: {}", e);
-                println!("Error details: {:?}", e);
-                
-                // Print the error chain
-                let mut source = e.source();
-                while let Some(err) = source {
-                    println!("Caused by: {:?}", err);
-                    source = err.source();
-                }
-            }
-            Err(panic_info) => {
-                println!("❌ Parsing panicked: {:?}", panic_info);
-            }
-        }
+    fn test_json_multibyte_utf8_blob_no_panic() {
+        let json = r#"{
+            "ManifestFileVersion": "éééééééééééé",
+            "FileManifestList": []
+        }"#;
+        let err = parse_buffer(json.as_bytes()).expect_err("non-ASCII blob must fail cleanly");
+        assert!(matches!(err, ManifestError::Invalid(_)));
     }
-
-    #[test]
-    fn test_all_manifest_files() {
-        use std::fs;
-        use std::path::Path;
-        
-        let test_dir = "test-manifests";
-        
-        if !Path::new(test_dir).exists() {
-            println!("⚠️  Test manifests directory not found, skipping comprehensive test");
-            return;
-        }
-        
-        let entries = fs::read_dir(test_dir).expect("Failed to read test-manifests directory");
-        let mut manifest_files: Vec<_> = entries
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let path = entry.path();
-                if path.extension()? == "manifest" {
-                    Some(path)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        
-        manifest_files.sort();
-        
-        println!("\n=== Testing {} manifest files ===", manifest_files.len());
-        
-        let mut results = Vec::new();
-        
-        for manifest_path in &manifest_files {
-            let file_name = manifest_path.file_name().unwrap().to_string_lossy();
-            println!("\n--- Testing: {} ---", file_name);
-            
-            match load(manifest_path) {
-                Ok(manifest) => {
-                    println!("✅ SUCCESS: Parsed successfully");
-                    
-                    if let Some(meta) = &manifest.meta {
-                        println!("   App Name: {}", meta.app_name);
-                        println!("   Build Version: {}", meta.build_version);
-                    }
-                    
-                    if let Some(chunk_list) = &manifest.chunk_list {
-                        println!("   Chunks: {}", chunk_list.count);
-                    }
-                    
-                    if let Some(file_list) = &manifest.file_list {
-                        println!("   Files: {}", file_list.count);
-                    }
-                    
-                    results.push((file_name.to_string(), true, None));
-                }
-                Err(e) => {
-                    println!("❌ FAILED: {}", e);
-                    
-                    // Print error chain
-                    let mut source = e.source();
-                    while let Some(err) = source {
-                        println!("   Caused by: {}", err);
-                        source = err.source();
-                    }
-                    
-                    results.push((file_name.to_string(), false, Some(e.to_string())));
-                }
-            }
-        }
-        
-        // Summary
-        println!("\n=== Test Summary ===");
-        let successful = results.iter().filter(|(_, success, _)| *success).count();
-        let failed = results.len() - successful;
-        
-        println!("Total: {} | Success: {} | Failed: {}", results.len(), successful, failed);
-        
-        for (name, success, error) in &results {
-            if *success {
-                println!("✅ {}", name);
-            } else {
-                println!("❌ {} - {}", name, error.as_ref().unwrap_or(&"Unknown error".to_string()));
-            }
-        }
-        
-        // We expect at least some manifests to parse successfully
-        assert!(successful > 0, "At least one manifest should parse successfully");
-    }
-
-
 }

@@ -1,16 +1,15 @@
 # Epic Games Manifest Parser
 
-A high-performance parser for Epic Games manifest files, available as both a Rust library and a Node.js native addon.
+A high-performance parser for Epic Games manifest files (`.manifest`, binary and legacy JSON), available as both a Rust library and a Node.js native addon.
 
 ## Features
 
-- Parse Epic Games manifest files (`.manifest` files)
-- Support for both synchronous and asynchronous operations
-- Handles compressed and uncompressed manifests
-- SHA-1 hash verification
-- Comprehensive error handling
-- High-performance native implementation
-- Cross-platform support (Windows, macOS, Linux)
+- Parse Epic Games manifest files (`.manifest` binary up to FeatureLevel 24 and legacy JSON)
+- Synchronous, asynchronous, buffer, and lightweight summary APIs
+- Zero-copy slice parsing with decompression bomb & allocation limits (`ParseOptions`)
+- Payload SHA-1 integrity verification (`sha1Verified`)
+- Parses `CustomFields`, `ManifestHeader` encryption/GUID metadata, `ManifestMeta` uninstall fields, `FileManifest` MD5/SHA-256/MIME/flags, and `Chunk` encryption key GUIDs
+- Cross-platform native NAPI-RS bindings (Windows, macOS, Linux, FreeBSD)
 
 ## Installation
 
@@ -26,101 +25,50 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-egdata-manifests-parser = "0.1.1"
+egdata-manifests-parser = "2.0.0"
 ```
 
 ## Usage
 
 ### Node.js
 
-#### Synchronous Example
-
 ```javascript
-import { parseManifestSync } from '@egdata/manifests-parser';
+import {
+    parseManifestSync,
+    parseManifestAsync,
+    parseManifestBuffer,
+    parseManifestBufferAsync,
+    parseManifestSummarySync,
+    parseManifestBufferSummaryAsync,
+} from '@egdata/manifests-parser';
 
-try {
-    const manifest = parseManifestSync('path/to/manifest.manifest');
-    
-    console.log('Manifest version:', manifest.header.version);
-    if (manifest.meta) {
-        console.log('App name:', manifest.meta.appName);
-        console.log('Build version:', manifest.meta.buildVersion);
-    }
-    
-    console.log('Files count:', manifest.fileList?.count || 0);
-    console.log('Chunks count:', manifest.chunkList?.count || 0);
-} catch (error) {
-    console.error('Error parsing manifest:', error.message);
-}
-```
+// Full parse (throws/rejects on invalid manifests or SHA-1 mismatch)
+const manifest = await parseManifestAsync('path/to/manifest.manifest', {
+    verifySha1: true,
+    includeChunkInParts: false,
+    includeChunkLookup: false,
+});
 
-#### Asynchronous Example
+console.log('Format:', manifest.format);
+console.log('App name:', manifest.meta?.appName);
+console.log('Download size:', manifest.downloadSize);
+console.log('Install size:', manifest.installSize);
+console.log('Custom fields:', manifest.customFields);
 
-```javascript
-import { parseManifestAsync } from '@egdata/manifests-parser';
-
-async function parseManifest() {
-    try {
-        const manifest = await parseManifestAsync('path/to/manifest.manifest');
-        
-        console.log('Manifest version:', manifest.header.version);
-        if (manifest.meta) {
-            console.log('App name:', manifest.meta.appName);
-            console.log('Build version:', manifest.meta.buildVersion);
-        }
-    } catch (error) {
-        console.error('Error parsing manifest:', error.message);
-    }
-}
-
-parseManifest();
-```
-
-#### Parse from Buffer
-
-```javascript
-import { parseManifestBuffer } from '@egdata/manifests-parser';
-import { readFileSync } from 'fs';
-
-const buffer = readFileSync('path/to/manifest.manifest');
-const manifest = parseManifestBuffer(buffer);
+// Fast lightweight summary (skips serializing file/chunk arrays to JS)
+const summary = await parseManifestBufferSummaryAsync(buffer);
+console.log(summary.chunkCount, summary.fileCount, summary.installTags);
 ```
 
 ### Rust Library
 
-#### Synchronous Example
-
 ```rust
-use egdata_manifests_parser::Manifest;
+use egdata_manifests_parser::{load, load_async, parse_buffer};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let manifest = Manifest::load("path/to/manifest.manifest")?;
-
-    println!("Manifest version: {}", manifest.header.version);
-    if let Some(meta) = &manifest.meta {
-        println!("App name: {}", meta.app_name);
-        println!("Build version: {}", meta.build_version);
-    }
-
-    Ok(())
-}
-```
-
-#### Asynchronous Example
-
-```rust
-use egdata_manifests_parser::Manifest;
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let manifest = Manifest::load_async("path/to/manifest.manifest").await?;
-
-    println!("Manifest version: {}", manifest.header.version);
-    if let Some(meta) = &manifest.meta {
-        println!("App name: {}", meta.app_name);
-        println!("Build version: {}", meta.build_version);
-    }
-
+    let manifest = load("path/to/manifest.manifest")?;
+    println!("Version: {}", manifest.header.version);
+    println!("Download size: {}", manifest.download_size);
     Ok(())
 }
 ```
@@ -129,136 +77,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Node.js Functions
 
-- `parseManifestSync(path: string): Manifest` - Parse manifest file synchronously
-- `parseManifestAsync(path: string): Promise<Manifest>` - Parse manifest file asynchronously
-- `parseManifestBuffer(buffer: Buffer): Manifest` - Parse manifest from buffer
+- `parseManifestSync(path: string, options?: ParseOptions): Manifest`
+- `parseManifestAsync(path: string, options?: ParseOptions): Promise<Manifest>`
+- `parseManifestBuffer(buffer: Buffer, options?: ParseOptions): Manifest`
+- `parseManifestBufferAsync(buffer: Buffer, options?: ParseOptions): Promise<Manifest>`
+- `parseManifestSummarySync(path: string, options?: ParseOptions): ManifestSummary`
+- `parseManifestSummaryAsync(path: string, options?: ParseOptions): Promise<ManifestSummary>`
+- `parseManifestBufferSummary(buffer: Buffer, options?: ParseOptions): ManifestSummary`
+- `parseManifestBufferSummaryAsync(buffer: Buffer, options?: ParseOptions): Promise<ManifestSummary>`
 
-### Data Structures
+### `ParseOptions`
 
-#### Manifest
 ```typescript
-interface Manifest {
-    header: ManifestHeader;
-    meta?: ManifestMeta;
-    chunkList?: ChunkDataList;
-    fileList?: FileManifestList;
+interface ParseOptions {
+    verifySha1?: boolean;            // default: true
+    maxDecompressedSize?: number;    // default: 256 MiB (268435456)
+    includeChunkInParts?: boolean;   // default: false
+    includeChunkLookup?: boolean;    // default: false
 }
 ```
 
-#### ManifestHeader
-```typescript
-interface ManifestHeader {
-    headerSize: number;
-    dataSizeUncompressed: number;
-    dataSizeCompressed: number;
-    sha1Hash: string;
-    storedAs: number;
-    version: number;
-    guid: string;
-    rollingHash: number;
-    hashType: number;
-}
-```
+## Breaking Changes in v2.0.0
 
-#### ManifestMeta
-```typescript
-interface ManifestMeta {
-    dataSize: number;
-    dataVersion: number;
-    featureLevel: number;
-    isFileData: boolean;
-    appId: number;
-    appName: string;
-    buildVersion: string;
-    launchExe: string;
-    launchCommand: string;
-    prereqIds: string[];
-    prereqName: string;
-    prereqPath: string;
-    prereqArgs: string;
-    buildId?: string;
-}
-```
-
-#### ChunkDataList
-```typescript
-interface ChunkDataList {
-    dataSize: number;
-    dataVersion: number;
-    count: number;
-    elements: Array<Chunk>;
-    chunkLookup: Record<string, number>;
-}
-```
-
-#### FileManifestList
-```typescript
-interface FileManifestList {
-    dataSize: number;
-    dataVersion: number;
-    count: number;
-    fileManifestList: Array<FileManifest>;
-}
-```
-
-#### Chunk
-```typescript
-interface Chunk {
-    guid: string;
-    hash: string;
-    shaHash: string;
-    group: number;
-    windowSize: number;
-    fileSize: string;
-}
-```
-
-#### FileManifest
-```typescript
-interface FileManifest {
-    filename: string;
-    symlinkTarget: string;
-    shaHash: string;
-    fileMetaFlags: number;
-    installTags: Array<string>;
-    chunkParts: Array<ChunkPart>;
-    fileSize: number;
-    mimeType: string;
-}
-```
-
-#### ChunkPart
-```typescript
-interface ChunkPart {
-    dataSize: number;
-    parentGuid: string;
-    offset: number;
-    size: number;
-    chunk?: Chunk;
-}
-```
+- **Proper error throwing/rejecting:** All Node.js functions now throw/reject on errors instead of returning `Error` instances as resolved values.
+- **Standard UE `FGuid` byte order:** Binary manifest GUIDs now match standard big-endian UUID formatting (consistent with JSON manifests and Epic CDN URLs).
+- **Numeric `Chunk.fileSize`:** `Chunk.fileSize` is now `number` instead of `string`.
+- **Opt-in heavy fields:** `ChunkPart.chunk` and `ChunkDataList.chunkLookup` default to `undefined` unless enabled via `ParseOptions` (`ChunkPart.chunkIndex` is always populated).
+- **Strict SHA-1 verification by default:** Fails with an error on payload SHA-1 mismatch unless `{ verifySha1: false }` is passed.
+- **Minimum Node.js version:** Requires Node.js `>= 20`.
 
 ## Development
 
-### Building the Node.js Package
-
 ```bash
-# Install dependencies
-npm install
-
-# Build for current platform
-npm run build
-
-# Build for all platforms
-npm run universal
-```
-
-### Building the Rust Library
-
-```bash
-cargo build --release
+pnpm install
+pnpm build
+pnpm test:run
+cargo test
 ```
 
 ## License
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+This project is licensed under the European Union Public Licence v. 1.2 (EUPL-1.2) - see the [LICENSE](LICENSE) file for details.

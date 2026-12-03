@@ -1,6 +1,6 @@
 {
   "name": "@egdata/manifests-parser-linux-arm64-musl",
-  "version": "1.0.10",
+  "version": "2.0.0",
   "cpu": [
     "arm64"
   ],
@@ -19,9 +19,9 @@
     "native"
   ],
   "author": "nachoaldamav",
-  "license": "MIT",
+  "license": "EUPL-1.2",
   "engines": {
-    "node": ">= 14"
+    "node": ">= 20"
   },
   "repository": "https://github.com/egdata-app/egdata-manifests-parser",
   "os": [
