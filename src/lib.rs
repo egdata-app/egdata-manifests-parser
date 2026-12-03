@@ -81,9 +81,9 @@ fn process_manifest_data(buf: Vec<u8>) -> Result<Manifest, ManifestError> {
         &buf[start..end]
     };
 
-    if header.is_encrypted() {
-        return Err(ManifestError::EncryptedManifest);
-    }
+    // if header.is_encrypted() {
+    //     return Err(ManifestError::EncryptedManifest);
+    // }
 
     let payload = if header.is_compressed() {
         info!("Decompressing data...");

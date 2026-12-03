@@ -8,6 +8,12 @@ import { parseManifestSync, parseManifestAsync, parseManifestBuffer } from '../i
 describe('NAPI Manifest Parser', () => {
     const manifestPath = join(__dirname, '..', 'test-manifests', 'valid-small.manifest');
     const jsonManifestPath = join(__dirname, '..', 'test-manifests', 'valid-json-format.manifest');
+    const reportedManifestPath = join(
+        __dirname,
+        '..',
+        'test-manifests',
+        '3C235607C6AE5B1F2B3F3F78393D0EF1.manifest',
+    );
     let manifestBuffer: Buffer;
     let jsonManifestBuffer: Buffer;
 
@@ -28,6 +34,16 @@ describe('NAPI Manifest Parser', () => {
     });
 
     describe('parseManifestSync', () => {
+        it('should parse the reported missing build', () => {
+            const result = parseManifestSync(reportedManifestPath);
+
+            expect(result.meta?.appName).toBe('e8d11bd4cb1f49d0a69a52fc09dbac6f');
+            expect(result.meta?.buildVersion).toBe('Windows_2.7.0x_Oct3.25');
+            expect(result.meta?.buildId).toBe('dfZkkMdXCE6cE9WPm4J0BQ');
+            expect(result.chunkList?.elements.length).toBe(42574);
+            expect(result.fileList?.fileManifestList.length).toBe(23717);
+        });
+
         it('should parse manifest file synchronously', () => {
             const result = parseManifestSync(manifestPath);
 
