@@ -233,7 +233,7 @@ jobs:
           cache: pnpm
           architecture: ${{ matrix.settings.architecture }}
       - name: Install dependencies
-        run: pnpm install
+        run: pnpm install --cpu ${{ matrix.settings.architecture }}
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
@@ -278,23 +278,27 @@ jobs:
           node -e "
             if ('${{ matrix.target }}'.startsWith('aarch64')) {
               console.log('PLATFORM=linux/arm64')
+              console.log('CPU=arm64')
             } else if ('${{ matrix.target }}'.startsWith('armv7')) {
               console.log('PLATFORM=linux/arm/v7')
+              console.log('CPU=arm')
             } else {
               console.log('PLATFORM=linux/amd64')
+              console.log('CPU=x64')
             }
           " >> $GITHUB_OUTPUT
           node -e "
             if ('${{ matrix.target }}'.endsWith('-musl')) {
               console.log('IMAGE=node:${{ matrix.node }}-alpine')
+              console.log('LIBC=musl')
             } else {
               console.log('IMAGE=node:${{ matrix.node }}-slim')
+              console.log('LIBC=glibc')
             }
           " >> $GITHUB_OUTPUT
           echo "PNPM_STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
-      # use --force to download the all platform/arch dependencies
       - name: Install dependencies
-        run: pnpm install --force
+        run: pnpm install --os linux --cpu ${{ steps.docker.outputs.CPU }} --libc ${{ steps.docker.outputs.LIBC }}
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
