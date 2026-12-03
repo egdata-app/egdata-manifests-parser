@@ -103,7 +103,7 @@ fn decode_blob_bytes(s: &str, expected_bytes: usize) -> Result<Vec<u8>, Manifest
     }
 
     let mut out = Vec::with_capacity(expected_bytes);
-    for chunk in s.as_bytes().chunks_exact(3) {
+    for chunk in s.as_bytes().as_chunks::<3>().0 {
         let part = std::str::from_utf8(chunk)
             .map_err(|e| ManifestError::Invalid(format!("invalid UTF-8 in blob: {}", e)))?;
         let val = part.parse::<u8>().map_err(|e| {
