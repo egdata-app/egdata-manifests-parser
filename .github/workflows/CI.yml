@@ -8,6 +8,7 @@ permissions:
   contents: write
   id-token: write
 'on':
+  workflow_dispatch:
   push:
     branches:
       - master
@@ -201,7 +202,7 @@ jobs:
             index.d.ts
           if-no-files-found: error
   test-macOS-windows-binding:
-    name: Test bindings on ${{ matrix.settings.target }} - node@${{ matrix.node }}
+    name: Test bindings on ${{ matrix.settings.target }}
     needs:
       - build
     strategy:
@@ -217,19 +218,15 @@ jobs:
           - host: macos-latest
             target: aarch64-apple-darwin
             architecture: arm64
-        node:
-          - '22'
-          - '24'
-          - '26'
     runs-on: ${{ matrix.settings.host }}
     steps:
       - uses: actions/checkout@v7
       - name: setup pnpm
         uses: pnpm/action-setup@v6
-      - name: Setup node
+      - name: Setup node 22
         uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node }}
+          node-version: '22'
           cache: pnpm
           architecture: ${{ matrix.settings.architecture }}
       - name: Install dependencies
@@ -242,8 +239,35 @@ jobs:
       - name: List packages
         run: ls -R .
         shell: bash
-      - name: Test bindings
-        run: npm run test:run
+      - name: Test bindings (node@22)
+        run: |
+          node -v
+          node -p process.arch
+          npm run test:run
+        env:
+          VITE_CJS_IGNORE_WARNING: true
+      - name: Setup node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          architecture: ${{ matrix.settings.architecture }}
+      - name: Test bindings (node@24)
+        run: |
+          node -v
+          node -p process.arch
+          npm run test:run
+        env:
+          VITE_CJS_IGNORE_WARNING: true
+      - name: Setup node 26
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          architecture: ${{ matrix.settings.architecture }}
+      - name: Test bindings (node@26)
+        run: |
+          node -v
+          node -p process.arch
+          npm run test:run
         env:
           VITE_CJS_IGNORE_WARNING: true
   test-linux-binding:
@@ -358,13 +382,18 @@ jobs:
       - name: Publish
         run: |
           npm config set provenance true
+          npm config set access public
           if git log -1 --pretty=%B | grep "^v\?[0-9]\+\.[0-9]\+\.[0-9]\+$";
           then
-            echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" >> ~/.npmrc
+            if [ -n "$NPM_TOKEN" ]; then
+              echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" >> ~/.npmrc
+            fi
             npm publish --access public
           elif git log -1 --pretty=%B | grep "^v\?[0-9]\+\.[0-9]\+\.[0-9]\+";
           then
-            echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" >> ~/.npmrc
+            if [ -n "$NPM_TOKEN" ]; then
+              echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" >> ~/.npmrc
+            fi
             npm publish --tag next --access public
           else
             echo "Not a release, skipping publish"
