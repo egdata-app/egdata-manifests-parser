@@ -61,18 +61,18 @@ impl ManifestMeta {
             None
         };
 
-        let (uninstall_action_path, uninstall_action_args) =
-            if data_version >= 2 && !sub.is_empty() {
-                let path = sub.fstring()?;
-                let args = if !sub.is_empty() {
-                    Some(sub.fstring()?)
-                } else {
-                    None
-                };
-                (Some(path), args)
+        let (uninstall_action_path, uninstall_action_args) = if data_version >= 2 && !sub.is_empty()
+        {
+            let path = sub.fstring()?;
+            let args = if !sub.is_empty() {
+                Some(sub.fstring()?)
             } else {
-                (None, None)
+                None
             };
+            (Some(path), args)
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
             data_size,

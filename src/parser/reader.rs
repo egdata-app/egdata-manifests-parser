@@ -220,9 +220,9 @@ impl<'a> SliceReader<'a> {
     pub fn fstring_array(&mut self) -> Result<Vec<String>, ManifestError> {
         let count = self.u32()? as usize;
         // Each FString header is at least 4 bytes (an i32 length).
-        let min_bytes = count.checked_mul(4).ok_or_else(|| {
-            ManifestError::Invalid("FString array count overflow".to_string())
-        })?;
+        let min_bytes = count
+            .checked_mul(4)
+            .ok_or_else(|| ManifestError::Invalid("FString array count overflow".to_string()))?;
         if min_bytes > self.remaining() {
             return Err(ManifestError::Invalid(format!(
                 "FString array count ({}) exceeds remaining {} bytes",

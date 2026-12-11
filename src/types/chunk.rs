@@ -24,7 +24,23 @@ pub struct Chunk {
     pub window_size: u32,
     pub file_size: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub chunk_key_guid: Option<String>,
+    pub encryption_secret_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_size_compressed: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aes_auth_tag: Option<String>,
+}
+
+impl Chunk {
+    /// Returns `true` if this chunk GUID is a BuildPatchServices synthetic `PaddingChunk`
+    /// (`00000001-0000-0000-0000-0000000000XX`).
+    pub fn is_padding_chunk(&self) -> bool {
+        self.guid
+            .strip_prefix("00000001-0000-0000-0000-0000000000")
+            .is_some_and(|suffix| {
+                suffix.len() == 2 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+    }
 }
 
 /// Collection of chunks referenced by files in the manifest.
@@ -96,7 +112,9 @@ impl ChunkDataList {
                 group: 0,
                 window_size: 0,
                 file_size: 0,
-                chunk_key_guid: None,
+                encryption_secret_id: None,
+                data_size_compressed: None,
+                aes_auth_tag: None,
             });
         }
 
@@ -124,13 +142,39 @@ impl ChunkDataList {
             })?;
         }
 
+        if data_version >= 1
+            && count_usize
+                .checked_mul(16)
+                .is_some_and(|needed| needed <= sub.remaining())
+        {
+            for chunk in &mut elements {
+                let secret = sub.fguid_bytes()?;
+                if secret != [0u8; 16] {
+                    chunk.encryption_secret_id = Some(Uuid::from_bytes(secret).to_string());
+                }
+            }
+        }
+
+        if data_version >= 2
+            && count_usize
+                .checked_mul(4)
+                .is_some_and(|needed| needed <= sub.remaining())
+        {
+            for chunk in &mut elements {
+                chunk.data_size_compressed = Some(sub.u32()?);
+            }
+        }
+
         if data_version >= 3
             && count_usize
                 .checked_mul(16)
                 .is_some_and(|needed| needed <= sub.remaining())
         {
             for chunk in &mut elements {
-                chunk.chunk_key_guid = Some(sub.fguid_string()?);
+                let tag = sub.read_slice(16)?;
+                if tag != [0u8; 16] {
+                    chunk.aes_auth_tag = Some(hex::encode(tag));
+                }
             }
         }
 

@@ -4,6 +4,7 @@ pub mod types;
 
 pub use types::chunk::{Chunk, ChunkDataList, ChunkPart};
 pub use types::custom_fields::CustomFields;
+pub use types::encrypted_data::{CipherHeader, EncryptedData};
 pub use types::file::{EFileMetaFlags, FileManifest, FileManifestList};
 pub use types::header::ManifestHeader;
 pub use types::manifest::{Manifest, ManifestSummary};
@@ -139,6 +140,7 @@ fn process_manifest_summary(
         install_tags: tag_set.into_iter().collect(),
         is_compressed,
         is_encrypted,
+        is_manifest_encrypted: manifest.is_manifest_encrypted,
         sha1_verified: manifest.sha1_verified,
     })
 }
@@ -181,14 +183,15 @@ fn process_manifest_data(
         }
 
         let decompressed =
-            decompress_to_vec_zlib_with_limit(payload_raw, options.max_decompressed_size)
-                .map_err(|e| match e.status {
+            decompress_to_vec_zlib_with_limit(payload_raw, options.max_decompressed_size).map_err(
+                |e| match e.status {
                     TINFLStatus::HasMoreOutput => ManifestError::SizeLimitExceeded {
                         limit: options.max_decompressed_size,
                         actual: declared_uncompressed.max(options.max_decompressed_size + 1),
                     },
                     _ => ManifestError::Inflate(e.to_string()),
-                })?;
+                },
+            )?;
 
         debug!("Decompressed payload: {} bytes", decompressed.len());
         Cow::Owned(decompressed)
@@ -228,6 +231,14 @@ fn process_manifest_data(
         HashMap::new()
     };
 
+    let encrypted_data =
+        if header.version >= 24 && header.encryption_secret_id.is_some() && cur.remaining() >= 5 {
+            Some(EncryptedData::read(&mut cur)?)
+        } else {
+            None
+        };
+    let is_manifest_encrypted = encrypted_data.as_ref().is_some_and(|e| e.payload_size > 0);
+
     let mut download_size: i64 = 0;
     for chunk in &chunk_list.elements {
         download_size = download_size
@@ -249,8 +260,10 @@ fn process_manifest_data(
         chunk_list: Some(chunk_list),
         file_list: Some(file_list),
         custom_fields,
+        encrypted_data,
         download_size,
         install_size,
+        is_manifest_encrypted,
         sha1_verified,
     })
 }
@@ -477,18 +490,49 @@ mod tests {
 
     #[test]
     fn test_ds2_v24_manifest() {
-        let manifest = load("test-manifests/ds2.manifest").expect("ds2.manifest should parse");
+        let raw_bytes = fs::read("test-manifests/ds2.manifest").expect("read ds2.manifest");
+        let manifest = parse_buffer(&raw_bytes).expect("ds2.manifest should parse");
 
         assert_eq!(manifest.header.header_size, 73);
         assert_eq!(manifest.header.version, 24);
         assert!(manifest.header.is_encrypted);
-        assert!(manifest.header.manifest_guid.is_some());
-        assert!(manifest.header.encryption_key_guid.is_some());
+        assert!(manifest.header.encryption_secret_id.is_some());
+        assert_eq!(
+            manifest.header.encryption_auth_tag.as_deref(),
+            Some(hex::encode(&raw_bytes[57..73]).as_str())
+        );
         assert!(manifest.sha1_verified);
 
+        assert!(manifest.is_manifest_encrypted);
+        let ed = manifest
+            .encrypted_data
+            .as_ref()
+            .expect("encrypted_data should be present");
+        assert!(ed.payload_size > 0);
+        assert!(ed.ciphertext_size > 0);
+        let ch = ed
+            .cipher_header
+            .as_ref()
+            .expect("cipher_header should be present");
+        assert!(ch.is_encrypted);
+        assert!(ch.data_size_uncompressed > 0);
+        assert!(!ch.initialization_vector.is_empty());
+
         let chunks = manifest.chunk_list.expect("chunks");
+        assert_eq!(chunks.data_version, 3);
         assert_eq!(chunks.count, 125_764);
-        assert!(chunks.elements[0].chunk_key_guid.is_some());
+        assert!(chunks.elements[0].encryption_secret_id.is_some());
+        assert!(chunks.elements[0].data_size_compressed.is_some());
+        assert_eq!(
+            chunks.elements[0].aes_auth_tag.as_deref().map(str::len),
+            Some(32)
+        );
+        assert!(
+            chunks
+                .elements
+                .iter()
+                .all(|c| c.data_size_compressed.is_some() && c.aes_auth_tag.is_some())
+        );
 
         let files = manifest.file_list.expect("files");
         assert_eq!(files.count, 274);
@@ -500,6 +544,122 @@ mod tests {
                 .iter()
                 .any(|f| f.mime_type.is_some())
         );
+
+        let summary = load_summary(
+            "test-manifests/ds2.manifest",
+            ResolvedParseOptions::default(),
+        )
+        .expect("ds2 summary");
+        assert!(summary.is_manifest_encrypted);
+    }
+
+    #[test]
+    fn test_v22_header_auth_tag_raw_bytes() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x44BEC00Cu32.to_le_bytes()); // magic
+        buf.extend_from_slice(&73u32.to_le_bytes()); // header_size
+        buf.extend_from_slice(&0u32.to_le_bytes()); // uncompressed
+        buf.extend_from_slice(&0u32.to_le_bytes()); // compressed
+        buf.extend_from_slice(&[0u8; 20]); // sha1
+        buf.push(0x02); // stored_as = encrypted
+        buf.extend_from_slice(&22u32.to_le_bytes()); // version = 22
+        // SecretId FGuid (LE words: 0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00)
+        buf.extend_from_slice(&[
+            0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55, 0xCC, 0xBB, 0xAA, 0x99, 0x00, 0xFF,
+            0xEE, 0xDD,
+        ]);
+        // Raw 16-byte AES-GCM AuthTag (must NOT be endian-swapped)
+        let raw_tag = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
+            0xEE, 0xFF,
+        ];
+        buf.extend_from_slice(&raw_tag);
+
+        let mut rdr = SliceReader::new(&buf);
+        let header = ManifestHeader::read(&mut rdr).expect("v22 header");
+        assert_eq!(header.version, 22);
+        assert_eq!(
+            header.encryption_secret_id.as_deref(),
+            Some("11223344-5566-7788-99aa-bbccddeeff00")
+        );
+        assert_eq!(
+            header.encryption_auth_tag.as_deref(),
+            Some("00112233445566778899aabbccddeeff")
+        );
+    }
+
+    #[test]
+    fn test_chunk_data_list_versions_1_and_2() {
+        let build_chunk_list =
+            |data_version: u8, secret_bytes: [u8; 16], compressed_size: Option<u32>| {
+                let mut body = Vec::new();
+                body.push(data_version);
+                body.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+                // Guid
+                body.extend_from_slice(&[1u8; 16]);
+                // Hash (u64)
+                body.extend_from_slice(&0x0102030405060708u64.to_le_bytes());
+                // ShaHash (20B)
+                body.extend_from_slice(&[2u8; 20]);
+                // Group (1B)
+                body.push(7);
+                // WindowSize (4B)
+                body.extend_from_slice(&(1024u32 * 1024).to_le_bytes());
+                // FileSize (8B)
+                body.extend_from_slice(&512u64.to_le_bytes());
+                if data_version >= 1 {
+                    body.extend_from_slice(&secret_bytes);
+                }
+                if let Some(cs) = compressed_size {
+                    body.extend_from_slice(&cs.to_le_bytes());
+                }
+
+                let mut full = Vec::new();
+                let data_size = (body.len() + 4) as u32;
+                full.extend_from_slice(&data_size.to_le_bytes());
+                full.extend_from_slice(&body);
+                full
+            };
+
+        // DataVersion = 1 with zero SecretId -> encryption_secret_id = None
+        let v1 = build_chunk_list(1, [0u8; 16], None);
+        let mut r1 = SliceReader::new(&v1);
+        let (list1, _) = ChunkDataList::read(&mut r1, false).expect("v1 chunk list");
+        assert_eq!(list1.data_version, 1);
+        assert!(list1.elements[0].encryption_secret_id.is_none());
+        assert!(list1.elements[0].data_size_compressed.is_none());
+        assert!(list1.elements[0].aes_auth_tag.is_none());
+
+        // DataVersion = 2 with non-zero SecretId + compressed size, no aes_auth_tag
+        let secret = [
+            0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55, 0xCC, 0xBB, 0xAA, 0x99, 0x00, 0xFF,
+            0xEE, 0xDD,
+        ];
+        let v2 = build_chunk_list(2, secret, Some(4096));
+        let mut r2 = SliceReader::new(&v2);
+        let (list2, _) = ChunkDataList::read(&mut r2, false).expect("v2 chunk list");
+        assert_eq!(list2.data_version, 2);
+        assert_eq!(
+            list2.elements[0].encryption_secret_id.as_deref(),
+            Some("11223344-5566-7788-99aa-bbccddeeff00")
+        );
+        assert_eq!(list2.elements[0].data_size_compressed, Some(4096));
+        assert!(list2.elements[0].aes_auth_tag.is_none());
+    }
+
+    #[test]
+    fn test_padding_chunk_detection() {
+        let padding = Chunk {
+            guid: "00000001-0000-0000-0000-0000000000ff".to_string(),
+            ..Default::default()
+        };
+        assert!(padding.is_padding_chunk());
+
+        let normal = Chunk {
+            guid: "b6e4c4a7-ff29-7845-9a13-5a0c8cf0a6fe".to_string(),
+            ..Default::default()
+        };
+        assert!(!normal.is_padding_chunk());
     }
 
     #[test]
@@ -529,7 +689,10 @@ mod tests {
         let async_manifest = load_async(&path).await.expect("async load");
         let summary = load_summary(&path, ResolvedParseOptions::default()).expect("summary");
 
-        assert_eq!(sync_manifest.header.sha1_hash, async_manifest.header.sha1_hash);
+        assert_eq!(
+            sync_manifest.header.sha1_hash,
+            async_manifest.header.sha1_hash
+        );
         assert_eq!(sync_manifest.download_size, async_manifest.download_size);
         assert_eq!(sync_manifest.install_size, async_manifest.install_size);
         assert_eq!(summary.download_size, sync_manifest.download_size);
@@ -670,11 +833,15 @@ mod tests {
             }
         }"#;
 
-        let manifest = parse_buffer(json).expect("JSON with blob AppID & omitted PrereqIds should parse");
+        let manifest =
+            parse_buffer(json).expect("JSON with blob AppID & omitted PrereqIds should parse");
         assert_eq!(manifest.header.version, 12);
         let meta = manifest.meta.expect("meta");
         assert_eq!(meta.app_id, 10_040_003);
-        assert_eq!(manifest.custom_fields.get("BuildLabel").map(String::as_str), Some("Live"));
+        assert_eq!(
+            manifest.custom_fields.get("BuildLabel").map(String::as_str),
+            Some("Live")
+        );
 
         let files = manifest.file_list.expect("files");
         // [119, 118, 0, 0] LE = 119 + 118 * 256 = 30,327

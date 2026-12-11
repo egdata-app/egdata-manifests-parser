@@ -8,7 +8,7 @@ A high-performance parser for Epic Games manifest files (`.manifest`, binary and
 - Synchronous, asynchronous, buffer, and lightweight summary APIs
 - Zero-copy slice parsing with decompression bomb & allocation limits (`ParseOptions`)
 - Payload SHA-1 integrity verification (`sha1Verified`)
-- Parses `CustomFields`, `ManifestHeader` encryption/GUID metadata, `ManifestMeta` uninstall fields, `FileManifest` MD5/SHA-256/MIME/flags, and `Chunk` encryption key GUIDs
+- Parses `CustomFields`, `ManifestHeader` encryption metadata (`encryptionSecretId`, `encryptionAuthTag`), `ManifestMeta` uninstall fields, `FileManifest` MD5/SHA-256/MIME/flags, `Chunk` v1–v3 encryption/compressed-size/auth-tag fields, and `FEncryptedData` / `FCipherHeader` (`encryptedData`, `isManifestEncrypted`)
 - Cross-platform native NAPI-RS bindings (Windows, macOS, Linux, FreeBSD)
 
 ## Installation
@@ -25,7 +25,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-egdata-manifests-parser = "2.0.0"
+egdata-manifests-parser = "3.0.0"
 ```
 
 ## Usage
@@ -96,6 +96,12 @@ interface ParseOptions {
     includeChunkLookup?: boolean;    // default: false
 }
 ```
+
+## Breaking Changes in v3.0.0
+
+- **`ManifestHeader` v22+ encryption fields:** Renamed `manifestGuid` to `encryptionSecretId` (`FGuid`, `version >= 22`) and replaced `encryptionKeyGuid` with `encryptionAuthTag` (raw 32-char lowercase hex AES-256-GCM auth tag without GUID endian-swapping).
+- **`Chunk` encryption & compression fields:** Renamed `chunkKeyGuid` to `encryptionSecretId` (parsed from `ChunkDataList` v1+), and added `dataSizeCompressed` (`v2+`) and `aesAuthTag` (`v3+`).
+- **`FEncryptedData` & `FCipherHeader` support:** Added `Manifest.encryptedData` and `isManifestEncrypted` on both `Manifest` and `ManifestSummary` (`FeatureLevel >= 24`).
 
 ## Breaking Changes in v2.0.0
 

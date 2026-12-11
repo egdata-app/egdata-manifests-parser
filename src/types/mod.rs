@@ -1,5 +1,6 @@
 pub mod chunk;
 pub mod custom_fields;
+pub mod encrypted_data;
 pub mod file;
 pub mod flags;
 pub mod header;

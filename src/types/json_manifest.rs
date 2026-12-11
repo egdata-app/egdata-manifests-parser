@@ -129,9 +129,8 @@ fn decode_blob_u32(s: &str) -> Result<u32, ManifestError> {
     // Epic normally writes 12 chars (4 bytes LE), though some fields may be 24 chars (8 bytes LE).
     if s.len() == 24 {
         let val = decode_blob_u64(s)?;
-        return u32::try_from(val).map_err(|_| {
-            ManifestError::Invalid(format!("blob u64 value {} overflows u32", val))
-        });
+        return u32::try_from(val)
+            .map_err(|_| ManifestError::Invalid(format!("blob u64 value {} overflows u32", val)));
     }
     let bytes = decode_blob_bytes(s, 4)?;
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
@@ -158,7 +157,9 @@ fn decode_blob_sha1(s: &str) -> Result<String, ManifestError> {
     Ok(hex::encode(bytes))
 }
 
-fn normalize_guid_map(map: &HashMap<String, String>) -> Result<HashMap<Uuid, String>, ManifestError> {
+fn normalize_guid_map(
+    map: &HashMap<String, String>,
+) -> Result<HashMap<Uuid, String>, ManifestError> {
     let mut out = HashMap::with_capacity(map.len());
     for (k, v) in map {
         let uuid = Uuid::from_str(k)
@@ -195,8 +196,8 @@ impl JsonManifest {
             version,
             is_compressed: false,
             is_encrypted: false,
-            manifest_guid: None,
-            encryption_key_guid: None,
+            encryption_secret_id: None,
+            encryption_auth_tag: None,
             extra_header_hex: None,
         };
 
@@ -348,7 +349,9 @@ impl JsonManifest {
                 group,
                 window_size,
                 file_size,
-                chunk_key_guid: None,
+                encryption_secret_id: None,
+                data_size_compressed: None,
+                aes_auth_tag: None,
             });
         }
 
@@ -437,8 +440,10 @@ impl JsonManifest {
             chunk_list: Some(chunk_list),
             file_list: Some(file_list),
             custom_fields: self.custom_fields,
+            encrypted_data: None,
             download_size,
             install_size,
+            is_manifest_encrypted: false,
             sha1_verified: true,
         })
     }

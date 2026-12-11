@@ -106,11 +106,18 @@ describe('NAPI Manifest Parser v2', () => {
             expect(ds2.header.headerSize).toBe(73);
             expect(ds2.header.version).toBe(24);
             expect(ds2.header.isEncrypted).toBe(true);
-            expect(ds2.header.manifestGuid).toBeDefined();
-            expect(ds2.header.encryptionKeyGuid).toBeDefined();
-            expect(ds2.chunkList?.elements[0].chunkKeyGuid).toBeDefined();
+            expect(ds2.header.encryptionSecretId).toBeDefined();
+            expect(ds2.header.encryptionAuthTag).toMatch(/^[a-f0-9]{32}$/);
+            expect(ds2.isManifestEncrypted).toBe(true);
+            expect(ds2.encryptedData).toBeDefined();
+            expect(ds2.encryptedData?.ciphertextSize).toBeGreaterThan(0);
+            expect(ds2.encryptedData?.cipherHeader?.isEncrypted).toBe(true);
+            expect(ds2.chunkList?.elements[0].encryptionSecretId).toBeDefined();
+            expect(ds2.chunkList?.elements[0].dataSizeCompressed).toBeTypeOf('number');
+            expect(ds2.chunkList?.elements[0].aesAuthTag).toMatch(/^[a-f0-9]{32}$/);
             expect(ds2.fileList?.fileManifestList[0].md5Hash).toMatch(/^[a-f0-9]{32}$/);
             expect(ds2.fileList?.fileManifestList[0].sha256Hash).toMatch(/^[a-f0-9]{64}$/);
+            expect(parseManifestSummarySync(ds2ManifestPath).isManifestEncrypted).toBe(true);
 
             const zoeti = parseManifestSync(zoetiManifestPath);
             expect(zoeti.fileList?.fileManifestList[0].md5Hash).toMatch(/^[a-f0-9]{32}$/);

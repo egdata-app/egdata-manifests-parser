@@ -4,7 +4,8 @@ use napi_derive::napi;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    chunk::ChunkDataList, file::FileManifestList, header::ManifestHeader, meta::ManifestMeta,
+    chunk::ChunkDataList, encrypted_data::EncryptedData, file::FileManifestList,
+    header::ManifestHeader, meta::ManifestMeta,
 };
 
 /// Whole parsed Epic Games manifest, JSON-serializable.
@@ -20,8 +21,11 @@ pub struct Manifest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_list: Option<FileManifestList>,
     pub custom_fields: HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted_data: Option<EncryptedData>,
     pub download_size: i64,
     pub install_size: i64,
+    pub is_manifest_encrypted: bool,
     pub sha1_verified: bool,
 }
 
@@ -41,5 +45,6 @@ pub struct ManifestSummary {
     pub install_tags: Vec<String>,
     pub is_compressed: bool,
     pub is_encrypted: bool,
+    pub is_manifest_encrypted: bool,
     pub sha1_verified: bool,
 }

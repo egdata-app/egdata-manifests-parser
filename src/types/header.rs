@@ -22,9 +22,9 @@ pub struct ManifestHeader {
     pub is_compressed: bool,
     pub is_encrypted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub manifest_guid: Option<String>,
+    pub encryption_secret_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub encryption_key_guid: Option<String>,
+    pub encryption_auth_tag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_header_hex: Option<String>,
 }
@@ -55,22 +55,22 @@ impl ManifestHeader {
 
         let version = if header_size >= 41 { rdr.u32()? } else { 0 };
 
-        let mut manifest_guid = None;
-        let mut encryption_key_guid = None;
+        let mut encryption_secret_id = None;
+        let mut encryption_auth_tag = None;
         let mut extra_header_hex = None;
 
         if header_size > 41 {
             let extra = rdr.read_slice((header_size - 41) as usize)?;
             extra_header_hex = Some(hex::encode(extra));
-            if extra.len() >= 32 {
+            if version >= 22 && extra.len() >= 32 {
                 let mut er = SliceReader::new(extra);
-                let mg = er.fguid_bytes()?;
-                if mg != [0u8; 16] {
-                    manifest_guid = Some(Uuid::from_bytes(mg).to_string());
+                let secret_bytes = er.fguid_bytes()?;
+                if secret_bytes != [0u8; 16] {
+                    encryption_secret_id = Some(Uuid::from_bytes(secret_bytes).to_string());
                 }
-                let eg = er.fguid_bytes()?;
-                if eg != [0u8; 16] {
-                    encryption_key_guid = Some(Uuid::from_bytes(eg).to_string());
+                let auth_tag = er.read_slice(16)?;
+                if auth_tag != [0u8; 16] {
+                    encryption_auth_tag = Some(hex::encode(auth_tag));
                 }
             }
         }
@@ -84,8 +84,8 @@ impl ManifestHeader {
             version,
             is_compressed: (stored_as & STORED_COMPRESSED) != 0,
             is_encrypted: (stored_as & STORED_ENCRYPTED) != 0,
-            manifest_guid,
-            encryption_key_guid,
+            encryption_secret_id,
+            encryption_auth_tag,
             extra_header_hex,
         })
     }
